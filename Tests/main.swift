@@ -93,6 +93,9 @@ do {
     try expect(session.advance(by: -1) == nil, "Previous must respect the start of the queue")
     try expect(session.advance(by: 1) == second, "Next must select the second file")
     try expect(session.advance(by: 1) == nil && session.current == second, "End of queue must not wrap")
+    let rejected = ["image.png", "image.jpg", "image.gif", "document.pdf", "captions.srt", "invalid.bin", "missing.mp4"].map { fixtures.appendingPathComponent($0) }
+    session.replace(with: rejected + [fixtures, first])
+    try expect(session.files == [first], "Only readable audio and video files may enter the queue; reject images, documents, subtitles, folders and missing paths")
     try expect(playbackTime(-1) == "0:00" && playbackTime(3_661_000) == "1:01:01", "Invalid and long time values")
     let captionStyle = SubtitleStyle(preferences: preferences)
     try expect(captionStyle.color == 0xFFFFFF && !SubtitleStyle.fontName.isEmpty && captionStyle.arguments.contains("--freetype-shadow-opacity=200"), "Captions must default to white with the macOS font and black shadow")
@@ -101,6 +104,13 @@ do {
     let pointer = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
     feedbackButton.mouseEntered(with: pointer)
     try expect(abs(feedbackButton.layer!.backgroundColor!.alpha - 0.65) < 0.01, "Hover feedback must brighten the button surface")
+    try expect(feedbackButton.layer!.backgroundColor == NSColor(white: 0.30, alpha: 0.65).cgColor, "Hover must be visibly brighter than the resting background")
+    feedbackButton.layer!.removeAllAnimations()
+    feedbackButton.isEnabled = true
+    try expect(feedbackButton.layer!.animation(forKey: "button.feedback") == nil, "Unchanged playback updates must not restart hover feedback")
+    feedbackButton.highlight(true)
+    try expect(abs(feedbackButton.layer!.backgroundColor!.alpha - 0.75) < 0.01, "Press feedback must remain distinct from hover")
+    feedbackButton.highlight(false)
     feedbackButton.mouseExited(with: pointer)
     try expect(abs(feedbackButton.layer!.backgroundColor!.alpha - 0.55) < 0.01, "Exit feedback must restore the button surface")
     print("PASS: local queue, boundaries, caption defaults and button feedback")
@@ -169,11 +179,32 @@ do {
         if file == "video.mp4" {
             let picker = findView("airplay", in: view)! as! AVRoutePickerView
             try expect(view.engine.usesNativePlayer && picker.player === view.engine.nativePlayer && picker.player!.allowsExternalPlayback, "Native video and the route picker must share the actual playing AVPlayer")
+            var routeChanges = 0
+            let observer = picker.observe(\.player, options: [.new]) { _, _ in routeChanges += 1 }
+            let observedAt = Date()
+            try waitUntil("playback updates while the route stays attached", timeout: 2) { Date().timeIntervalSince(observedAt) > 0.5 }
+            try expect(routeChanges == 0, "Playback progress must not rebind the AirPlay player or disturb route selection")
+            observer.invalidate()
         }
         if ["silence.ogg", "video.mkv", "video.webm", "video.avi"].contains(file) {
             try expect(!view.engine.usesNativePlayer, "The fallback must handle formats outside the native playback set")
         }
-        print("PASS: real decoding and playback of \(file)")
+        view.togglePlayback()
+        try waitUntil("pause \(file) for initial clock") { view.snapshot.phase == .paused }
+        view.engine.seek(to: 0)
+        try waitUntil("zero clock for \(file)") { view.snapshot.position < 100 }
+        let clockTimeline = findView("timeline", in: view)! as! TimelineSlider
+        for fraction in [0.2, 0.8] {
+            let point = clockTimeline.convert(NSPoint(x: clockTimeline.bounds.width * fraction, y: clockTimeline.bounds.midY), to: nil)
+            let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+            clockTimeline.mouseMoved(with: event)
+            let text = findView("timeline.time", in: view)! as! NSTextField
+            try expect(text.stringValue == "0:00 / \(playbackTime(view.snapshot.duration))", "Hover must show the actual zero clock at any cursor position in \(file)")
+            clockTimeline.mouseExited(with: event)
+        }
+        view.togglePlayback()
+        try waitUntil("resume \(file) after initial clock") { view.snapshot.phase == .playing }
+        print("PASS: real decoding, playback and zero-based elapsed clock of \(file)")
     }
 
     window.makeFirstResponder(findView("timeline", in: view))
@@ -191,7 +222,7 @@ do {
     let hoverEvent = NSEvent.mouseEvent(with: .mouseMoved, location: hoverPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
     let positionBeforeHover = view.snapshot.position
     timeline.mouseMoved(with: hoverEvent)
-    try expect(!timeHover.isHidden && timeText.stringValue == "\(playbackTime(view.snapshot.duration / 2)) / \(playbackTime(view.snapshot.duration))", "Timeline hover must show pointer time / total with spaces")
+    try expect(!timeHover.isHidden && timeText.stringValue == "\(playbackTime(view.snapshot.position)) / \(playbackTime(view.snapshot.duration))", "Timeline hover must show actual playback time / total with spaces")
     try expect(view.snapshot.position == positionBeforeHover && view.snapshot.phase == .paused, "Hover must not seek or change playback")
     timeline.mouseExited(with: hoverEvent)
     try expect(timeHover.isHidden, "Time must hide immediately when leaving the timeline")
@@ -216,7 +247,10 @@ do {
     view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
     try waitUntil("before the new idle timeout", timeout: 1) { Date().timeIntervalSince(leftControlAt) > 0.7 }
     try expect(view.controlsVisible, "Leaving a control must allow a full second before hiding")
+    try waitUntil("middle of the slower fade", timeout: 1) { Date().timeIntervalSince(leftControlAt) > 1.25 }
+    try expect(!view.controlsHidden, "The fade out must still be in progress a quarter-second after the inactivity threshold")
     try waitUntil("hide after leaving controls", timeout: 1) { view.controlsHidden }
+    try expect(Date().timeIntervalSince(leftControlAt) >= 1.5, "The inactivity fade must take approximately 0.55 seconds")
     window.setContentSize(NSSize(width: 560, height: 320))
     view.layoutSubtreeIfNeeded()
     view.showSettings()
@@ -290,7 +324,10 @@ do {
     try waitUntil("replay after the last file") { view.snapshot.phase == .playing && view.snapshot.position < view.snapshot.duration }
     print("PASS: automatic advance and end of queue")
 
-    view.open([fixtures.appendingPathComponent("invalid.bin")])
+    let activeBeforeRejected = view.snapshot.requestID
+    view.open(rejected + [fixtures])
+    try expect(view.snapshot.requestID == activeBeforeRejected, "Rejected non-media inputs must preserve current playback")
+    view.open([fixtures.appendingPathComponent("invalid.mp4")])
     try waitUntil("invalid file error") { view.snapshot.phase == .failed }
     view.open([first])
     try waitUntil("recover after a decoding error") { view.snapshot.phase == .playing && view.snapshot.position > 0 }
