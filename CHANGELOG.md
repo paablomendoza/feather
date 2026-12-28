@@ -1,0 +1,31 @@
+# changes
+
+## 0.6.0
+
+- media controls now fade with pointer activity and stay hidden behind settings.
+- play, back and forward share a 32 pt size and sit closer together.
+- volume starts at 50%, with a moving knob and matching vertical fill.
+- native playback and airplay share an AVPlayer; libvlc remains the fallback.
+- settings background is 75% opaque; control backgrounds are 55%.
+- accent changed to `#0f3040`; hover time now has spaces around `/`.
+- filename uses the same rounded background and shadow as the controls.
+
+## 0.5.0
+
+uniform header buttons, hover-only time, translucent settings and lowercase interface text.
+
+## 0.4.0
+
+bottom transport controls and scrollable settings inside the player window.
+
+## 0.3.0
+
+subtitle styling, vertical volume and helvetica typography.
+
+## 0.2.0
+
+renamed to feather and replaced the browser player with a native macOS app using libvlc.
+
+## 0.1.0
+
+initial local browser player.

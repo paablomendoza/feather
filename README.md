@@ -1,0 +1,45 @@
+# feather
+
+a small macOS media player. open a file from finder, drop it onto the window, or press ⌘o.
+
+## build
+
+requires macOS 13+, xcode command line tools and a VLC 3 installation matching the mac's architecture.
+
+```sh
+bash scripts/build.sh
+open dist/feather.app
+```
+
+the script produces the app and a zip in `dist/`. set `VLC_APP` if VLC is installed elsewhere. the finished app bundles its fallback engine; VLC does not need to be installed on the destination mac. builds are signed locally and are not notarized.
+
+## playback
+
+compatible files play through AVPlayer, shared with the native airplay picker. libvlc handles files that AVPlayer cannot open, and external subtitle files. airplay is unavailable while the fallback engine is active. airplay requires a compatible receiver.
+
+the app opens local files only. multiple files play in order. volume starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
+
+| shortcut | action |
+| --- | --- |
+| ⌘o | open files |
+| space | play / pause |
+| ← / → | back / forward 5 seconds |
+| ↑ / ↓ | volume |
+| m | mute |
+| f / double-click | full screen |
+| ⌘, | settings |
+| escape | close settings / leave full screen |
+
+controls fade out after 0.125 s without pointer activity. pointer movement reveals them after a 0.1 s delay. opening settings hides all media controls; closing it restores them. time appears over the timeline as `0:43 / 2:00:49`.
+
+settings includes playback speed, repeat, always on top, subtitle tracks, external subtitles and text styling. applying subtitle styles may switch native playback to libvlc. plain-text subtitles support the custom styles; image subtitles and authored ASS styles can retain their own appearance.
+
+## tests
+
+```sh
+bash scripts/test.sh
+```
+
+requires ffmpeg to generate silent fixtures. tests cover playback, seeking, volume, visibility timing, settings, queue transitions, subtitles, error recovery and native full screen. run them in a macOS desktop session without interacting with the test window.
+
+see [THIRD_PARTY.md](THIRD_PARTY.md) for libvlc attribution and distribution notes.
