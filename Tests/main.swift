@@ -94,7 +94,16 @@ do {
     try expect(session.advance(by: 1) == second, "Next must select the second file")
     try expect(session.advance(by: 1) == nil && session.current == second, "End of queue must not wrap")
     try expect(playbackTime(-1) == "0:00" && playbackTime(3_661_000) == "1:01:01", "Invalid and long time values")
-    print("PASS: local queue, duplicate handling, boundaries and times")
+    let captionStyle = SubtitleStyle(preferences: preferences)
+    try expect(captionStyle.color == 0xFFFFFF && !SubtitleStyle.fontName.isEmpty && captionStyle.arguments.contains("--freetype-shadow-opacity=200"), "Captions must default to white with the macOS font and black shadow")
+    let feedbackButton = FeatherButton(frame: NSRect(x: 0, y: 0, width: 32, height: 32))
+    FeatherAppearance.controlBackground(feedbackButton)
+    let pointer = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+    feedbackButton.mouseEntered(with: pointer)
+    try expect(abs(feedbackButton.layer!.backgroundColor!.alpha - 0.65) < 0.01, "Hover feedback must brighten the button surface")
+    feedbackButton.mouseExited(with: pointer)
+    try expect(abs(feedbackButton.layer!.backgroundColor!.alpha - 0.55) < 0.01, "Exit feedback must restore the button surface")
+    print("PASS: local queue, boundaries, caption defaults and button feedback")
 
     for dimensions in [NSSize(width: 560, height: 320), NSSize(width: 960, height: 540), NSSize(width: 1440, height: 900)] {
         window.setContentSize(dimensions)
@@ -251,7 +260,7 @@ do {
     let subtitlePosition = view.snapshot.position
     var style = SubtitleStyle(preferences: preferences)
     style.size = 40
-    style.color = 0xB8B8B8
+    style.color = 0xFFFF00
     style.outline = 4
     style.margin = 60
     view.engine.configureSubtitles(style: style, delay: 1.25)
