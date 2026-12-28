@@ -28,6 +28,11 @@ func click(_ point: NSPoint, in view: NSView) {
     }
 }
 
+func press(_ characters: String, code: UInt16, in window: NSWindow) {
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+    NSApp.postEvent(event, atStart: false)
+}
+
 func checkSettings(in view: PlayerView) throws {
     let numberOfWindows = NSApp.windows.count
     view.showSettings()
@@ -115,7 +120,7 @@ do {
         try expect(abs(playRect.minX - backRect.maxX - 8) < 0.5 && abs(forwardRect.minX - playRect.maxX - 8) < 0.5, "Transport buttons must have 8 pt horizontal gaps")
         let airplay = findView("airplay", in: view)! as! AVRoutePickerView
         let airplayRect = view.convert(airplay.bounds, from: airplay)
-        try expect(abs(airplayRect.maxX - lineRect.maxX) < 0.5 && abs(airplayRect.midY - playRect.midY) < 0.5, "Native airplay picker must align to the timeline right edge and transport row")
+        try expect(abs(airplayRect.maxX - backdropRect.maxX) < 0.5 && abs(airplayRect.midY - playRect.midY) < 0.5, "Airplay and timeline backgrounds must share the right edge and transport row")
         try expect(volume.bounds.height > volume.bounds.width && view.convert(volume.bounds, from: volume).midX > lineRect.maxX, "Volume must be vertical and on the right")
         try expect((back as! NSButton).title.isEmpty && (back as! NSButton).image != nil && (forward as! NSButton).title.isEmpty && (forward as! NSButton).image != nil, "Skip controls must be symbols without text")
         try expect(play.layer?.backgroundColor != nil && play.layer!.cornerRadius > 0 && play.layer!.shadowOpacity > 0, "Controls must have rounded gray backgrounds and soft shadows")
@@ -135,6 +140,16 @@ do {
     }
     view.toggleMute()
     print("PASS: vertical volume input, knob, fill and engine values at 0/50/100 percent")
+    window.makeFirstResponder(volume)
+    press("m", code: 46, in: window)
+    try waitUntil("mute shortcut after volume focus") { !preferences.bool(forKey: "muted") }
+    press("m", code: 46, in: window)
+    try waitUntil("restore mute after slider shortcut") { preferences.bool(forKey: "muted") }
+    print("PASS: keyboard shortcuts remain active after using volume")
+
+    let builtApp = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/feather.app")
+    let icon = NSImage(contentsOf: builtApp.appendingPathComponent("Contents/Resources/AppIcon.icns"))
+    try expect(icon?.isValid == true && icon!.representations.contains { $0.pixelsWide == 1024 }, "The built app must contain a valid high-resolution icon")
 
     let playbackFiles = uiOnly ? [("video.mp4", true)] : [("silence.wav", false), ("silence.mp3", false), ("silence.flac", false), ("silence.ogg", false), ("video.mp4", true), ("video.mkv", true), ("video.webm", true), ("video.avi", true)]
     for (file, video) in playbackFiles {
@@ -152,8 +167,9 @@ do {
         print("PASS: real decoding and playback of \(file)")
     }
 
-    view.togglePlayback()
-    try waitUntil("pause") { view.snapshot.phase == .paused }
+    window.makeFirstResponder(findView("timeline", in: view))
+    press(" ", code: 49, in: window)
+    try waitUntil("pause with timeline focused") { view.snapshot.phase == .paused }
     view.engine.seek(to: 3000)
     try waitUntil("seek") { view.snapshot.position >= 2500 }
     let timeline = findView("timeline", in: view)! as! TimelineSlider
@@ -272,6 +288,37 @@ do {
     print("PASS: malformed media and engine recovery")
     }
 
+    let closeItem = NSMenuItem(title: "close current media", action: #selector(PlayerView.closeCurrentMedia), keyEquivalent: "")
+    for file in ["video.mp4", "video.avi"] {
+        let url = fixtures.appendingPathComponent(file)
+        view.open([url])
+        try waitUntil("ready before closing \(file)") { view.snapshot.phase == .playing && view.snapshot.position > 150 }
+        try expect(view.validateUserInterfaceItem(closeItem), "Close media must be enabled for a loaded file")
+        view.showSettings()
+        let windowsBeforeClose = NSApp.windows.count
+        view.closeCurrentMedia()
+        try expect(view.session.current == nil && view.session.files.isEmpty && view.snapshot.phase == .idle, "Close media must clear the queue and playback state")
+        try expect(window.isVisible && NSApp.windows.count == windowsBeforeClose && findView("settings.overlay", in: view)!.isHidden, "Closing media must retain the player window and close settings")
+        try expect(!(findView("play", in: view)! as! NSButton).isEnabled && !(findView("timeline", in: view)! as! NSSlider).isEnabled && view.engine.nativePlayer.currentItem == nil, "Idle controls must not retain media")
+        try expect((findView("airplay", in: view)! as! AVRoutePickerView).player == nil && !view.validateUserInterfaceItem(closeItem), "Idle airplay and close media must be unavailable")
+        let idleAt = Date()
+        try waitUntil("old callbacks cannot revive closed media", timeout: 2) { Date().timeIntervalSince(idleAt) > 1.2 }
+        try expect(view.snapshot.phase == .idle && view.controlsVisible, "The home screen must remain idle with visible controls")
+        view.open([url])
+        try waitUntil("reopen \(file)") { view.snapshot.phase == .playing && view.snapshot.position > 150 }
+        let activeRequest = view.snapshot.requestID
+        view.open([URL(string: "https://example.com/not-local.mp4")!])
+        try expect(view.session.current == url && view.snapshot.requestID == activeRequest, "Rejected inputs must preserve the active local media")
+    }
+    for file in ["video.mp4", "video.avi", "video.mp4", "video.avi"] {
+        view.open([fixtures.appendingPathComponent(file)])
+        view.closeCurrentMedia()
+    }
+    let cancelledAt = Date()
+    try waitUntil("cancel pending native and fallback loads", timeout: 2) { Date().timeIntervalSince(cancelledAt) > 0.6 }
+    try expect(view.snapshot.phase == .idle && view.engine.nativePlayer.currentItem == nil, "Cancelled loads must not restart playback")
+    print("PASS: close, home screen, cancelled loads, reopening and rejected inputs for both engines")
+
     view.open([fixtures.appendingPathComponent("video.mp4")])
     try waitUntil("video ready for full-screen interface check") { view.snapshot.phase == .playing && view.snapshot.hasVideo }
     view.togglePlayback()
@@ -283,12 +330,16 @@ do {
     view.showSettings()
     let normalSettingsWidth = findView("settings.panel", in: view)!.frame.width
     view.closeSettings()
-    window.toggleFullScreen(nil)
-    try waitUntil("enter actual full screen", timeout: 12) { enteredFullScreen }
+    window.makeFirstResponder(volume)
+    press("f", code: 3, in: window)
+    try waitUntil("enter actual full screen with volume focused", timeout: 12) { enteredFullScreen }
     view.layoutSubtreeIfNeeded()
     try checkSettings(in: view)
     try expect(findView("settings.panel", in: view)!.frame.width > normalSettingsWidth, "Settings must expand horizontally in full screen")
     let fullPlay = findView("play", in: view)!
+    let fullAirplay = findView("airplay", in: view)!
+    let fullTimelineBackground = findView("timeline.background", in: view)!
+    try expect(abs(view.convert(fullAirplay.bounds, from: fullAirplay).maxX - view.convert(fullTimelineBackground.bounds, from: fullTimelineBackground).maxX) < 0.5, "Full screen must preserve airplay's right-edge alignment")
     try expect(view.convert(fullPlay.bounds, from: fullPlay).maxY < view.bounds.midY, "Full screen must keep controls at the bottom")
     try waitUntil("full-screen chrome hides with inactivity", timeout: 2) { view.controlsHidden }
     view.mediaPointerMoved()
