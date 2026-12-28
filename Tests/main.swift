@@ -1,0 +1,316 @@
+import AppKit
+import AVKit
+
+struct TestFailure: Error, CustomStringConvertible { let description: String }
+func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    if !condition() { throw TestFailure(description: message) }
+}
+func waitUntil(_ message: String, timeout: TimeInterval = 8, _ condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(timeout)
+    while !condition() {
+        guard Date() < deadline else { throw TestFailure(description: "Timed out: \(message)") }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+        while let event = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+            NSApp.sendEvent(event)
+        }
+    }
+}
+func findView(_ identifier: String, in root: NSView) -> NSView? {
+    if root.identifier?.rawValue == identifier { return root }
+    return root.subviews.lazy.compactMap { findView(identifier, in: $0) }.first
+}
+func click(_ point: NSPoint, in view: NSView) {
+    let location = view.convert(point, to: nil)
+    let number = view.window!.windowNumber
+    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+        let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: number, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        NSApp.postEvent(event, atStart: false)
+    }
+}
+
+func checkSettings(in view: PlayerView) throws {
+    let numberOfWindows = NSApp.windows.count
+    view.showSettings()
+    let overlay = findView("settings.overlay", in: view)!
+    try waitUntil("media controls fade behind settings", timeout: 2) { view.controlsHidden }
+    view.mediaPointerMoved()
+    try expect(!view.controlsVisible, "Pointer activity inside settings must not reveal media controls")
+    let panel = findView("settings.panel", in: view)!
+    let scroll = findView("settings.scroll", in: view)! as! NSScrollView
+    let apply = findView("settings.apply", in: view)!
+    try expect(!overlay.isHidden && panel.window === view.window, "Settings must be inside the player window")
+    try expect(NSApp.windows.count == numberOfWindows, "Settings must not create another window")
+    let panelRect = view.convert(panel.bounds, from: panel)
+    try expect(abs(panelRect.midX - view.bounds.midX) < 0.5 && abs(panelRect.midY - view.bounds.midY) < 0.5, "Settings must be centered")
+    try expect(view.bounds.contains(panelRect), "Settings must stay within the player")
+    try expect(panelRect.width >= min(500, view.bounds.width - 32) && panelRect.width >= min(1040, view.bounds.width * 0.70), "Settings must use the available horizontal space")
+    try expect(abs(panel.layer!.backgroundColor!.alpha - 0.75) < 0.01, "Settings must have a 75 percent background")
+    try expect(!scroll.drawsBackground && !scroll.contentView.drawsBackground && scroll.documentView!.layer?.backgroundColor == nil, "The settings content must preserve panel translucency")
+    try expect(scroll.hasVerticalScroller && scroll.documentView!.frame.width <= scroll.contentSize.width + 0.5, "Settings must fit horizontally and allow scrolling")
+    try expect(apply.superview === panel && panel.bounds.contains(apply.frame), "Apply must remain in the fixed panel footer")
+    try expect(apply.frame.maxY < scroll.frame.minY && abs(panel.bounds.maxX - apply.frame.maxX - 24) < 0.5, "Apply must be at the bottom right below the scrolling options")
+    for id in ["settings.open", "settings.loadSubtitle"] {
+        let button = findView(id, in: view)!
+        try expect(button.superview === panel && button.frame.minY > scroll.frame.maxY && panel.bounds.contains(button.frame), "Both file actions must stay in the fixed settings header")
+    }
+    if view.bounds.height <= 320 {
+        try expect(scroll.documentView!.frame.height > scroll.contentSize.height, "Small windows must scroll all settings options")
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.documentView!.bounds.height))
+        try expect(panel.bounds.contains(apply.frame), "Apply must remain visible while options scroll")
+    }
+    let close = findView("settings.close", in: view)! as! NSButton
+    close.performClick(nil)
+    try expect(overlay.isHidden, "The X must close Settings")
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+app.finishLaunching()
+app.appearance = NSAppearance(named: .darkAqua)
+let uiOnly = CommandLine.arguments.contains("--ui-only")
+let fixtures = URL(fileURLWithPath: CommandLine.arguments[1])
+let preferencesName = "app.feather.tests.\(UUID().uuidString)"
+let preferences = UserDefaults(suiteName: preferencesName)!
+preferences.set(true, forKey: "muted")
+let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 720, height: 420), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+window.isReleasedWhenClosed = false
+window.collectionBehavior = .fullScreenPrimary
+let view = PlayerView(frame: NSRect(x: 0, y: 0, width: 720, height: 420), pluginDirectory: CommandLine.arguments[2], preferences: preferences)
+window.contentView = view
+window.makeKeyAndOrderFront(nil)
+
+do {
+    var session = PlaybackSession()
+    let first = fixtures.appendingPathComponent("silence.wav")
+    let second = fixtures.appendingPathComponent("silence.flac")
+    session.replace(with: [first, first, URL(string: "https://example.com/video.mp4")!, second])
+    try expect(session.files == [first, second], "Queue must normalize local paths and ignore duplicates and remote URLs")
+    try expect(session.advance(by: -1) == nil, "Previous must respect the start of the queue")
+    try expect(session.advance(by: 1) == second, "Next must select the second file")
+    try expect(session.advance(by: 1) == nil && session.current == second, "End of queue must not wrap")
+    try expect(playbackTime(-1) == "0:00" && playbackTime(3_661_000) == "1:01:01", "Invalid and long time values")
+    print("PASS: local queue, duplicate handling, boundaries and times")
+
+    for dimensions in [NSSize(width: 560, height: 320), NSSize(width: 960, height: 540), NSSize(width: 1440, height: 900)] {
+        window.setContentSize(dimensions)
+        view.layoutSubtreeIfNeeded()
+        let timeline = findView("timeline", in: view)!
+        let play = findView("play", in: view)!
+        let back = findView("back5", in: view)!
+        let forward = findView("forward5", in: view)!
+        let volume = findView("volume", in: view)!
+        let lineRect = view.convert(timeline.bounds, from: timeline)
+        let playRect = view.convert(play.bounds, from: play)
+        let backRect = view.convert(back.bounds, from: back)
+        let forwardRect = view.convert(forward.bounds, from: forward)
+        try expect(abs(playRect.midX - view.bounds.midX) < 0.5 && playRect.maxY < view.bounds.midY, "Playback controls must be centered at the bottom and leave the video center clear")
+        let backdrop = findView("timeline.background", in: view)!
+        let backdropRect = view.convert(backdrop.bounds, from: backdrop)
+        try expect(abs(backdropRect.minY - playRect.maxY - 8) < 0.5, "The timeline-to-buttons gap must be 8 pt")
+        try expect(backdropRect.contains(lineRect) && abs(lineRect.minX - backdropRect.minX - 12) < 0.5 && abs(backdropRect.maxX - lineRect.maxX - 12) < 0.5, "The timeline background must extend 12 pt beyond both ends of the line")
+        try expect(abs(backdrop.layer!.backgroundColor!.alpha - 0.55) < 0.01 && backdrop.layer!.cornerRadius == 10, "Control surfaces must be translucent with slightly rounder corners")
+        let headerButtons = ["header.settings", "header.fullscreen", "header.minimize", "header.close"].map { findView($0, in: view)! }
+        try expect(headerButtons.allSatisfy { $0.frame.size == NSSize(width: 28, height: 28) && $0.layer!.cornerRadius == 10 && $0.layer!.shadowRadius == 4 && $0.layer!.shadowOpacity == 0.07 }, "All header button backgrounds and shadows must have identical dimensions and styling")
+        try expect(playRect.size == backRect.size && playRect.size == forwardRect.size && playRect.width == 32, "All three transport buttons must be 32 pt squares")
+        try expect(abs(playRect.minX - backRect.maxX - 8) < 0.5 && abs(forwardRect.minX - playRect.maxX - 8) < 0.5, "Transport buttons must have 8 pt horizontal gaps")
+        let airplay = findView("airplay", in: view)! as! AVRoutePickerView
+        let airplayRect = view.convert(airplay.bounds, from: airplay)
+        try expect(abs(airplayRect.maxX - lineRect.maxX) < 0.5 && abs(airplayRect.midY - playRect.midY) < 0.5, "Native airplay picker must align to the timeline right edge and transport row")
+        try expect(volume.bounds.height > volume.bounds.width && view.convert(volume.bounds, from: volume).midX > lineRect.maxX, "Volume must be vertical and on the right")
+        try expect((back as! NSButton).title.isEmpty && (back as! NSButton).image != nil && (forward as! NSButton).title.isEmpty && (forward as! NSButton).image != nil, "Skip controls must be symbols without text")
+        try expect(play.layer?.backgroundColor != nil && play.layer!.cornerRadius > 0 && play.layer!.shadowOpacity > 0, "Controls must have rounded gray backgrounds and soft shadows")
+        try checkSettings(in: view)
+    }
+    window.setContentSize(NSSize(width: 720, height: 420))
+    print("PASS: equal compact controls, timeline padding, native route picker and translucent settings at three window sizes")
+    let volume = findView("volume", in: view)! as! VolumeSlider
+    try expect(volume.doubleValue == 50 && abs(volume.knobCenter.y - volume.bounds.midY) < 0.5, "Volume must start at a real 50 percent")
+    let volumeRect = view.convert(volume.bounds, from: volume)
+    for value in [0.0, 100.0, 50.0] {
+        let physicalPoint = NSPoint(x: volumeRect.midX, y: volumeRect.minY + 4 + (volumeRect.height - 8) * value / 100)
+        let point = volume.convert(physicalPoint, from: view)
+        click(physicalPoint, in: view)
+        try waitUntil("volume click at \(value) percent") { abs(volume.doubleValue - value) < 0.5 }
+        try expect(abs(volume.knobCenter.y - point.y) < 0.5 && abs(Double(view.engine.nativePlayer.volume) * 100 - value) < 0.5, "Volume knob, fill and engine level must agree")
+    }
+    view.toggleMute()
+    print("PASS: vertical volume input, knob, fill and engine values at 0/50/100 percent")
+
+    let playbackFiles = uiOnly ? [("video.mp4", true)] : [("silence.wav", false), ("silence.mp3", false), ("silence.flac", false), ("silence.ogg", false), ("video.mp4", true), ("video.mkv", true), ("video.webm", true), ("video.avi", true)]
+    for (file, video) in playbackFiles {
+        view.open([fixtures.appendingPathComponent(file)])
+        try waitUntil("decode \(file), state=\(view.snapshot.phase)") {
+            view.snapshot.phase == .playing && view.snapshot.position > 150 && view.snapshot.duration > 0 && view.snapshot.hasVideo == video
+        }
+        if file == "video.mp4" {
+            let picker = findView("airplay", in: view)! as! AVRoutePickerView
+            try expect(view.engine.usesNativePlayer && picker.player === view.engine.nativePlayer && picker.player!.allowsExternalPlayback, "Native video and the route picker must share the actual playing AVPlayer")
+        }
+        if ["silence.ogg", "video.mkv", "video.webm", "video.avi"].contains(file) {
+            try expect(!view.engine.usesNativePlayer, "The fallback must handle formats outside the native playback set")
+        }
+        print("PASS: real decoding and playback of \(file)")
+    }
+
+    view.togglePlayback()
+    try waitUntil("pause") { view.snapshot.phase == .paused }
+    view.engine.seek(to: 3000)
+    try waitUntil("seek") { view.snapshot.position >= 2500 }
+    let timeline = findView("timeline", in: view)! as! TimelineSlider
+    let timeHover = findView("timeline.hover", in: view)!
+    let timeText = findView("timeline.time", in: view)! as! NSTextField
+    let exitHover = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+    timeline.mouseExited(with: exitHover)
+    try expect(timeHover.isHidden, "Time must not be shown outside timeline hover")
+    let hoverPoint = timeline.convert(NSPoint(x: timeline.bounds.midX, y: timeline.bounds.midY), to: nil)
+    let hoverEvent = NSEvent.mouseEvent(with: .mouseMoved, location: hoverPoint, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+    let positionBeforeHover = view.snapshot.position
+    timeline.mouseMoved(with: hoverEvent)
+    try expect(!timeHover.isHidden && timeText.stringValue == "\(playbackTime(view.snapshot.duration / 2)) / \(playbackTime(view.snapshot.duration))", "Timeline hover must show pointer time / total with spaces")
+    try expect(view.snapshot.position == positionBeforeHover && view.snapshot.phase == .paused, "Hover must not seek or change playback")
+    timeline.mouseExited(with: hoverEvent)
+    try expect(timeHover.isHidden, "Time must hide immediately when leaving the timeline")
+    print("PASS: hover-only timeline time without affecting playback")
+    try waitUntil("controls disappear after inactivity", timeout: 2) { view.controlsHidden }
+    let motionAt = Date()
+    view.mediaPointerMoved()
+    try expect(!view.controlsVisible, "Pointer movement must not reveal controls immediately")
+    try waitUntil("before the reveal delay", timeout: 0.2) { Date().timeIntervalSince(motionAt) >= 0.07 }
+    try expect(!view.controlsVisible, "Controls must wait a tenth of a second before revealing")
+    try waitUntil("delayed fade in", timeout: 0.3) { view.controlsVisible }
+    try expect(Date().timeIntervalSince(motionAt) >= 0.09, "Reveal delay must be approximately 0.1 seconds")
+    try waitUntil("idle fade out", timeout: 2) { view.controlsHidden }
+    let hoverPlay = findView("play", in: view)!
+    let hoverPlayRect = view.convert(hoverPlay.bounds, from: hoverPlay)
+    view.mediaPointerMoved(over: NSPoint(x: hoverPlayRect.midX, y: hoverPlayRect.midY))
+    try waitUntil("hover reveals controls", timeout: 0.5) { view.controlsVisible }
+    let hoverStarted = Date()
+    try waitUntil("hover beyond the inactivity timeout", timeout: 2) { Date().timeIntervalSince(hoverStarted) > 1.3 }
+    try expect(view.controlsVisible && !view.controlsHidden, "Hovering a control must prevent the inactivity fade")
+    let leftControlAt = Date()
+    view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
+    try waitUntil("before the new idle timeout", timeout: 1) { Date().timeIntervalSince(leftControlAt) > 0.7 }
+    try expect(view.controlsVisible, "Leaving a control must allow a full second before hiding")
+    try waitUntil("hide after leaving controls", timeout: 1) { view.controlsHidden }
+    window.setContentSize(NSSize(width: 560, height: 320))
+    view.layoutSubtreeIfNeeded()
+    view.showSettings()
+    try waitUntil("settings hides all media chrome") { view.controlsHidden }
+    let play = findView("play", in: view)!
+    let playRect = view.convert(play.bounds, from: play)
+    let positionBeforeDismiss = view.snapshot.position
+    let dismissPoint = NSPoint(x: playRect.midX, y: playRect.minY + 4)
+    let settingsPanel = findView("settings.panel", in: view)!
+    try expect(!view.convert(settingsPanel.bounds, from: settingsPanel).contains(dismissPoint), "The dismissing test click must be outside the panel")
+    click(dismissPoint, in: view)
+    try waitUntil("outside click dismisses settings") { findView("settings.overlay", in: view)!.isHidden }
+    let dismissedAt = Date()
+    try waitUntil("dismissal does not click through", timeout: 1) { Date().timeIntervalSince(dismissedAt) > 0.3 }
+    try expect(view.snapshot.phase == .paused && abs(view.snapshot.position - positionBeforeDismiss) < 100, "Outside click must not activate the play button underneath")
+    view.showSettings()
+    (findView("settings.apply", in: view)! as! NSButton).performClick(nil)
+    try expect(findView("settings.overlay", in: view)!.isHidden, "Apply must close settings")
+    window.setContentSize(NSSize(width: 720, height: 420))
+    view.togglePlayback()
+    try waitUntil("resume") { view.snapshot.phase == .playing }
+    try waitUntil("playing video shows no media chrome", timeout: 2) { view.controlsHidden }
+    view.showSettings()
+    click(NSPoint(x: 24, y: 24), in: view)
+    try waitUntil("outside dismissal during playback") { findView("settings.overlay", in: view)!.isHidden }
+    try expect(view.snapshot.phase == .playing, "Outside dismissal must not pause playback")
+    print("PASS: 0.1 s delayed reveal, 1 s idle fade, settings suppression, apply and outside dismissal")
+
+    if !uiOnly {
+    let videoURL = fixtures.appendingPathComponent("video.mp4")
+    view.open([videoURL])
+    try waitUntil("video ready for subtitles") { view.snapshot.phase == .playing && view.snapshot.hasVideo }
+    view.togglePlayback()
+    try waitUntil("pause before subtitle styling") { view.snapshot.phase == .paused }
+    view.engine.seek(to: 3000)
+    try waitUntil("subtitle test position") { view.snapshot.position >= 2800 }
+    view.engine.loadSubtitle(fixtures.appendingPathComponent("captions.srt"))
+    try waitUntil("load and select external subtitles") { !view.snapshot.subtitleTracks.filter({ $0.id != -1 }).isEmpty && view.snapshot.subtitleID != -1 }
+    try expect(view.snapshot.phase == .paused && abs(view.snapshot.position - 3000) < 500, "Switching to fallback for external subtitles must retain pause and position")
+    let subtitleID = view.snapshot.subtitleID
+    let subtitlePosition = view.snapshot.position
+    var style = SubtitleStyle(preferences: preferences)
+    style.size = 40
+    style.color = 0xB8B8B8
+    style.outline = 4
+    style.margin = 60
+    view.engine.configureSubtitles(style: style, delay: 1.25)
+    try waitUntil("subtitle styling preserves pause, position and selection", timeout: 12) {
+        view.snapshot.phase == .paused && abs(view.snapshot.position - subtitlePosition) < 500 && view.snapshot.subtitleDelay == 1_250_000 && view.snapshot.subtitleID == subtitleID
+    }
+    view.engine.selectSubtitle(-1)
+    try waitUntil("turn subtitles off") { view.snapshot.subtitleID == -1 }
+    view.togglePlayback()
+    try waitUntil("resume before live subtitle styling") { view.snapshot.phase == .playing }
+    let playingPosition = view.snapshot.position
+    style.size = 32
+    view.engine.configureSubtitles(style: style, delay: 0.5)
+    try waitUntil("subtitle styling preserves active playback", timeout: 12) {
+        view.snapshot.phase == .playing && view.snapshot.position >= playingPosition - 500 && view.snapshot.subtitleDelay == 500_000 && view.snapshot.subtitleID == -1
+    }
+    print("PASS: external subtitles, styling, timing, selection and playback state preservation")
+
+    view.open([first, second])
+    try waitUntil("first queued file") { view.snapshot.url == first && view.snapshot.phase == .playing && view.snapshot.duration > 0 }
+    view.engine.seek(to: view.snapshot.duration)
+    try waitUntil("advance automatically") { view.session.current == second && view.snapshot.phase == .playing }
+    view.engine.seek(to: view.snapshot.duration)
+    try waitUntil("stop after the last file") { view.snapshot.phase == .ended }
+    try expect(view.session.current == second, "End must retain the current file")
+    view.togglePlayback()
+    try waitUntil("replay after the last file") { view.snapshot.phase == .playing && view.snapshot.position < view.snapshot.duration }
+    print("PASS: automatic advance and end of queue")
+
+    view.open([fixtures.appendingPathComponent("invalid.bin")])
+    try waitUntil("invalid file error") { view.snapshot.phase == .failed }
+    view.open([first])
+    try waitUntil("recover after a decoding error") { view.snapshot.phase == .playing && view.snapshot.position > 0 }
+    print("PASS: malformed media and engine recovery")
+    }
+
+    view.open([fixtures.appendingPathComponent("video.mp4")])
+    try waitUntil("video ready for full-screen interface check") { view.snapshot.phase == .playing && view.snapshot.hasVideo }
+    view.togglePlayback()
+    try waitUntil("pause full-screen fixture") { view.snapshot.phase == .paused }
+    var enteredFullScreen = false
+    var exitedFullScreen = false
+    let enteredObserver = NotificationCenter.default.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { _ in enteredFullScreen = true }
+    let exitedObserver = NotificationCenter.default.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { _ in exitedFullScreen = true }
+    view.showSettings()
+    let normalSettingsWidth = findView("settings.panel", in: view)!.frame.width
+    view.closeSettings()
+    window.toggleFullScreen(nil)
+    try waitUntil("enter actual full screen", timeout: 12) { enteredFullScreen }
+    view.layoutSubtreeIfNeeded()
+    try checkSettings(in: view)
+    try expect(findView("settings.panel", in: view)!.frame.width > normalSettingsWidth, "Settings must expand horizontally in full screen")
+    let fullPlay = findView("play", in: view)!
+    try expect(view.convert(fullPlay.bounds, from: fullPlay).maxY < view.bounds.midY, "Full screen must keep controls at the bottom")
+    try waitUntil("full-screen chrome hides with inactivity", timeout: 2) { view.controlsHidden }
+    view.mediaPointerMoved()
+    try waitUntil("full-screen chrome reappears after movement", timeout: 0.5) { view.controlsVisible }
+    window.toggleFullScreen(nil)
+    try waitUntil("leave full screen", timeout: 12) { exitedFullScreen }
+    NotificationCenter.default.removeObserver(enteredObserver)
+    NotificationCenter.default.removeObserver(exitedObserver)
+    print("PASS: controls and Settings in actual macOS full-screen mode")
+
+    var didStop = false
+    view.engine.shutDown { didStop = true }
+    try waitUntil("engine shutdown without blocking Cocoa") { didStop }
+    window.close()
+    preferences.removePersistentDomain(forName: preferencesName)
+    print("PASS: clean shutdown")
+    exit(0)
+} catch {
+    fputs("FAIL: \(error)\nSnapshot: \(view.snapshot)\n", stderr)
+    var didStop = false
+    view.engine.shutDown { didStop = true }
+    try? waitUntil("shutdown after test failure", timeout: 5) { didStop }
+    preferences.removePersistentDomain(forName: preferencesName)
+    exit(1)
+}
