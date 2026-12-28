@@ -25,6 +25,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     private let seek = TimelineSlider()
     private let volumeSlider = VolumeSlider()
     private let routePicker = AVRoutePickerView()
+    private let airplayButton = FeatherButton()
     private lazy var visibility = ControlsVisibility(views: [header, playbackControls, volumeDock])
     private let playButton = FeatherButton()
     private let backButton = FeatherButton()
@@ -114,6 +115,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         playButton.frame = NSRect(x: 40, y: 0, width: 32, height: 32)
         forwardButton.frame = NSRect(x: 80, y: 0, width: 32, height: 32)
         routePicker.frame = NSRect(x: timelineBackdrop.frame.maxX - 32, y: 0, width: 32, height: 32)
+        airplayButton.frame = routePicker.frame
         volumeDock.frame = NSRect(x: bounds.width - 55, y: bounds.midY - 80, width: 30, height: 160)
         volumeSlider.frame = NSRect(x: 7, y: 36, width: 16, height: 120)
         muteButton.frame = NSRect(x: 1, y: 0, width: 28, height: 28)
@@ -180,11 +182,14 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     }
 
     private func updateRoutePicker() {
-        let player = engine.usesNativePlayer ? engine.nativePlayer : nil
+        let player = engine.nativePlayer.currentItem != nil ? engine.nativePlayer : nil
         if routePicker.player !== player { routePicker.player = player }
         routePicker.alphaValue = engine.usesNativePlayer ? 1 : 0.35
-        routePicker.toolTip = engine.usesNativePlayer ? "airplay" : "airplay is unavailable for this file"
+        routePicker.toolTip = "airplay"
         routePicker.subviews.compactMap { $0 as? NSControl }.forEach { $0.isEnabled = engine.usesNativePlayer }
+        routePicker.isHidden = !engine.airplayReady
+        airplayButton.isHidden = engine.airplayReady
+        airplayButton.isEnabled = snapshot.url != nil && snapshot.phase != .failed && !engine.isPreparingAirPlay
     }
 
     private func configurePlaceholder() {
@@ -286,7 +291,10 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         routePicker.setRoutePickerButtonColor(FeatherAppearance.gray, for: .active)
         FeatherAppearance.controlBackground(routePicker)
         playbackControls.addSubview(routePicker)
-        pointerControls += [timelineBackdrop, backButton, playButton, forwardButton, routePicker]
+        configure(airplayButton, symbol: "airplayvideo", label: "airplay", action: #selector(showAirPlay), fixedSize: false)
+        airplayButton.identifier = .init("airplay.prepare")
+        playbackControls.addSubview(airplayButton)
+        pointerControls += [timelineBackdrop, backButton, playButton, forwardButton, routePicker, airplayButton]
     }
 
     private func updateTimelineHover(_ fraction: CGFloat?) {
@@ -406,6 +414,36 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     }
 
     @objc func togglePlayback() { guard session.current != nil else { return }; engine.toggle() }
+    @objc private func showAirPlay() {
+        guard session.current != nil, !engine.isPreparingAirPlay else { return }
+        let request = snapshot.requestID
+        visibility.hold(true)
+        airplayButton.isEnabled = false
+        engine.prepareAirPlay { [weak self] result in
+            guard let self else { return }
+            visibility.hold(false)
+            guard snapshot.requestID == request else { return }
+            updateRoutePicker()
+            switch result {
+            case .success:
+                guard settingsOverlay.isHidden else { return }
+                routePicker.layoutSubtreeIfNeeded()
+                func button(in view: NSView) -> NSButton? {
+                    if let button = view as? NSButton { return button }
+                    return view.subviews.lazy.compactMap { button(in: $0) }.first
+                }
+                button(in: routePicker)?.performClick(nil)
+            case .failure(let error):
+                guard !(error is CancellationError), let window else { return }
+                let alert = NSAlert()
+                alert.messageText = "unable to start airplay"
+                alert.informativeText = String(error.localizedDescription.prefix(300))
+                alert.addButton(withTitle: "close")
+                if let content = alert.window.contentView { FeatherAppearance.apply(to: content) }
+                alert.beginSheetModal(for: window)
+            }
+        }
+    }
     @objc func backFiveSeconds() { engine.seek(to: snapshot.position - 5000) }
     @objc func forwardFiveSeconds() { engine.seek(to: snapshot.position + 5000) }
     @objc func closeWindow() { window?.close() }

@@ -97,21 +97,8 @@ final class VLCPlaybackEngine {
     func configureSubtitles(style: SubtitleStyle, delay: Double) {
         queue.async { [self] in
             subtitleDelay = Int64(min(30, max(-30, delay.isFinite ? delay : 0)) * 1_000_000)
-            guard style != subtitleStyle else {
-                if let player { libvlc_video_set_spu_delay(player, subtitleDelay) }
-                return
-            }
             subtitleStyle = style
-            if let player, let url {
-                restore = restore ?? (restoringState?.position ?? libvlc_media_player_get_time(player), desiredPaused, libvlc_video_get_spu(player))
-                restoringState = nil
-                releasePlayer()
-                createPlayer()
-                start(url)
-            } else {
-                releasePlayer()
-                createPlayer()
-            }
+            if let player { libvlc_video_set_spu_delay(player, subtitleDelay) }
         }
     }
 

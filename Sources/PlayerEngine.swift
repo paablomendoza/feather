@@ -38,15 +38,39 @@ final class PlayerEngine {
     private var muted = false
     private var subtitleStyle: SubtitleStyle
     private var subtitleDelay: Double = 0
+    private let tools: MediaTools
+    private let captionOverlay: CaptionOverlay
+    private var captionStore = CaptionStore()
+    private var mediaInfo: MediaInfo?
+    private var inspectionTask: Task<Void, Never>?
+    private var subtitleTask: Task<Void, Never>?
+    private var airplayTask: Task<Void, Never>?
+    private var externalSubtitle: URL?
+    private var selectedSubtitle: Int32 = -1
+    private var originalTracks: [SubtitleTrack] = []
+    private var bridge: AirPlayBridge?
+    private var previousBridge: AirPlayBridge?
+    private var bridgeReady = false
+    private var nativeRestoring = false
+    private var airplayCompletion: ((Result<Void, Error>) -> Void)?
+    private var continueAirPlay = false
+    var isPreparingAirPlay: Bool { airplayCompletion != nil }
+    var airplayReady: Bool { bridgeReady && usesNativePlayer }
+    var airplayDiagnostics: String { bridge?.diagnostics ?? "no stream" }
 
     init(videoView: NSView, pluginDirectory: String, subtitleStyle: SubtitleStyle) {
         self.pluginDirectory = pluginDirectory
         self.subtitleStyle = subtitleStyle
+        tools = MediaTools(directory: URL(fileURLWithPath: pluginDirectory).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Helpers"))
+        captionOverlay = CaptionOverlay(style: subtitleStyle)
         for surface in [fallbackSurface, nativeSurface] {
             surface.frame = videoView.bounds
             surface.autoresizingMask = [.width, .height]
             videoView.addSubview(surface)
         }
+        captionOverlay.frame = videoView.bounds
+        captionOverlay.autoresizingMask = [.width, .height]
+        videoView.addSubview(captionOverlay)
         nativeSurface.wantsLayer = true
         let layer = AVPlayerLayer(player: nativePlayer)
         layer.videoGravity = .resizeAspect
@@ -58,10 +82,22 @@ final class PlayerEngine {
 
     func load(_ url: URL) {
         guard MediaFiles.accepts(url) else { return }
+        continueAirPlay = nativePlayer.isExternalPlaybackActive
+        inspectionTask?.cancel(); subtitleTask?.cancel(); airplayTask?.cancel()
+        if continueAirPlay && bridgeReady {
+            previousBridge?.stop()
+            previousBridge = bridge
+        } else { bridge?.stop() }
+        bridge = nil; bridgeReady = false
+        finishAirPlay(.failure(CancellationError()))
+        mediaInfo = nil; externalSubtitle = nil; selectedSubtitle = -1; originalTracks = []
+        captionStore = CaptionStore()
+        captionStore.update(delay: subtitleDelay)
+        captionOverlay.text = ""
         loadTask?.cancel()
         generation = UUID()
         let request = generation
-        stopNative()
+        stopNative(clear: !continueAirPlay)
         fallback?.stop()
         snapshot = PlaybackSnapshot(url: url, phase: .loading, requestID: request)
         wantsToPlay = true
@@ -69,8 +105,17 @@ final class PlayerEngine {
         usesNativePlayer = false
         usingFallback = false
         onUpdate?(snapshot)
+        inspectionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let info = try await tools.inspect(url)
+                guard !Task.isCancelled, generation == request else { return }
+                installInfo(info)
+                if continueAirPlay { prepareAirPlay { _ in } }
+            } catch { /* Native and fallback playback can continue without conversion metadata. */ }
+        }
         let nativeFormats: Set<String> = ["mp4", "m4v", "mov", "mp3", "m4a", "aac", "wav", "aif", "aiff", "caf", "flac"]
-        guard nativeFormats.contains(url.pathExtension.lowercased()) else { startFallback(); return }
+        guard !continueAirPlay, nativeFormats.contains(url.pathExtension.lowercased()) else { startFallback(); return }
         loadTask = Task { @MainActor [weak self] in
             let asset = AVURLAsset(url: url)
             do {
@@ -78,8 +123,7 @@ final class PlayerEngine {
                 let videoTracks = try await asset.loadTracks(withMediaType: .video)
                 let group = try await asset.loadMediaSelectionGroup(for: .legible)
                 guard let self, !Task.isCancelled, generation == request else { return }
-                let customSubtitles = subtitleStyle.size != 28 || subtitleStyle.color != 0xFFFFFF || subtitleStyle.outline != 2 || subtitleStyle.margin != 28 || subtitleDelay != 0
-                if playable && !(group?.options.isEmpty == false && customSubtitles) {
+                if playable {
                     startNative(asset: asset, hasVideo: !videoTracks.isEmpty, group: group)
                 } else { startFallback() }
             } catch {
@@ -89,7 +133,8 @@ final class PlayerEngine {
         }
     }
 
-    private func startNative(asset: AVAsset, hasVideo: Bool, group: AVMediaSelectionGroup?) {
+    private func startNative(asset: AVAsset, hasVideo: Bool, group: AVMediaSelectionGroup?, position: Int64 = 0, prepared: Bool = false) {
+        stopNative(clear: false)
         usesNativePlayer = true
         usingFallback = false
         nativeSurface.isHidden = false
@@ -97,23 +142,37 @@ final class PlayerEngine {
         snapshot.hasVideo = hasVideo
         selectionGroup = group
         let item = AVPlayerItem(asset: asset)
-        let captionColor: [Double] = subtitleStyle.color == 0xFFFF00 ? [1, 1, 1, 0] : [1, 1, 1, 1]
-        if let rule = AVTextStyleRule(textMarkupAttributes: [
-            kCMTextMarkupAttribute_FontFamilyName as String: SubtitleStyle.fontName,
-            kCMTextMarkupAttribute_ForegroundColorARGB as String: captionColor
-        ]) {
-            item.textStyleRules = [rule]
-        }
+        applyNativeCaptionStyle(item)
+        item.preferredForwardBufferDuration = 6
+        nativeRestoring = position > 0 || prepared
         nativePlayer.replaceCurrentItem(with: item)
         nativePlayer.volume = Float(volume) / 100
         nativePlayer.isMuted = muted
         statusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self, usesNativePlayer, nativePlayer.currentItem === item else { return }
-                if item.status == .failed { startFallback(restoring: true) }
+                if item.status == .failed {
+                    if prepared { bridge?.stop(); bridge = nil; bridgeReady = false; finishAirPlay(.failure(item.error ?? MediaError.invalid)) }
+                    startFallback(restoring: true)
+                }
                 else if item.status == .readyToPlay {
-                    if wantsToPlay { nativePlayer.playImmediately(atRate: rate) }
-                    publishNative()
+                    if nativeRestoring {
+                        nativePlayer.seek(to: CMTime(value: position, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                            DispatchQueue.main.async {
+                                guard let self, finished, self.nativePlayer.currentItem === item else { return }
+                                self.nativeRestoring = false
+                                self.fallback?.stop()
+                                self.updateNativeSelection()
+                                if self.wantsToPlay { self.nativePlayer.playImmediately(atRate: self.rate) }
+                                self.publishNative()
+                                if prepared { self.bridgeReady = true; self.finishAirPlay(.success(())) }
+                            }
+                        }
+                    } else {
+                        updateNativeSelection()
+                        if wantsToPlay { nativePlayer.playImmediately(atRate: rate) }
+                        publishNative()
+                    }
                 }
             }
         }
@@ -126,30 +185,32 @@ final class PlayerEngine {
         }
     }
 
-    private func stopNative() {
+    private func stopNative(clear: Bool = true) {
         statusObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
         nativePlayer.pause()
-        nativePlayer.replaceCurrentItem(with: nil)
+        if clear { nativePlayer.replaceCurrentItem(with: nil) }
         selectionGroup = nil
+        nativeRestoring = false
     }
 
     private func startFallback(restoring: Bool = false, subtitle: URL? = nil) {
         guard let url = snapshot.url else { return }
         let position = restoring ? snapshot.position : 0
         let paused = !wantsToPlay
-        let subtitleIndex = restoring && subtitle == nil ? Int(snapshot.subtitleID) - 1 : nil
+        let subtitleIndex: Int? = nil
         usesNativePlayer = false
         usingFallback = true
-        stopNative()
+        stopNative(clear: !continueAirPlay)
         nativeSurface.isHidden = true
         fallbackSurface.isHidden = false
         if fallback == nil {
             let engine = VLCPlaybackEngine(videoView: fallbackSurface, pluginDirectory: pluginDirectory, subtitleStyle: subtitleStyle)
             engine.onUpdate = { [weak self] state in
                 guard let self, usingFallback, state.url == snapshot.url, state.requestID == generation else { return }
+                originalTracks = state.subtitleTracks
                 snapshot = state
-                onUpdate?(state)
+                publishSnapshot()
             }
             fallback = engine
         }
@@ -161,7 +222,7 @@ final class PlayerEngine {
     func toggle() {
         guard snapshot.url != nil else { return }
         if !usesNativePlayer && !usingFallback { wantsToPlay.toggle(); return }
-        guard usesNativePlayer else { fallback?.toggle(); return }
+        guard usesNativePlayer else { wantsToPlay.toggle(); fallback?.toggle(); return }
         if ended {
             let request = generation
             wantsToPlay = true
@@ -204,14 +265,46 @@ final class PlayerEngine {
     }
 
     func configureSubtitles(style: SubtitleStyle, delay: Double) {
-        let changed = style != subtitleStyle || delay != subtitleDelay
         subtitleStyle = style
-        subtitleDelay = delay
-        if usesNativePlayer && changed && selectionGroup?.options.isEmpty == false { startFallback(restoring: true) }
-        else { fallback?.configureSubtitles(style: style, delay: delay) }
+        subtitleDelay = min(30, max(-30, delay.isFinite ? delay : 0))
+        captionOverlay.style = style
+        captionStore.update(delay: subtitleDelay)
+        if let item = nativePlayer.currentItem { applyNativeCaptionStyle(item) }
+        fallback?.configureSubtitles(style: style, delay: subtitleDelay)
+        publishSnapshot()
     }
 
     func selectSubtitle(_ id: Int32) {
+        if id == -1 || id == 1_000_000 || mediaInfo?.subtitles.contains(where: { $0.id == id }) == true {
+            selectedSubtitle = id
+            subtitleTask?.cancel()
+            captionStore.update(cues: [], enabled: false)
+            captionOverlay.text = ""
+            updateNativeSelection()
+            if let track = mediaInfo?.subtitles.first(where: { $0.id == id }), !track.text {
+                let index = mediaInfo!.subtitles.firstIndex(where: { $0.id == id })!
+                let tracks = originalTracks.filter { $0.id != -1 }
+                if tracks.indices.contains(index) { fallback?.selectSubtitle(tracks[index].id) }
+            } else {
+                fallback?.selectSubtitle(-1)
+                let source = id == 1_000_000 ? externalSubtitle : snapshot.url
+                let stream = mediaInfo?.subtitles.first { $0.id == id }?.stream
+                if id != -1, let source {
+                    let request = generation
+                    subtitleTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        do {
+                            let cues = try await tools.subtitles(source, stream: stream)
+                            guard !Task.isCancelled, generation == request, selectedSubtitle == id else { return }
+                            captionStore.update(cues: cues, enabled: true)
+                            publishSnapshot()
+                        } catch { /* Keep video running if a subtitle file cannot be read. */ }
+                    }
+                }
+            }
+            publishSnapshot()
+            return
+        }
         guard usesNativePlayer else { fallback?.selectSubtitle(id); return }
         guard let group = selectionGroup, let item = nativePlayer.currentItem else { return }
         let index = Int(id) - 1
@@ -220,13 +313,15 @@ final class PlayerEngine {
     }
 
     func loadSubtitle(_ url: URL) {
-        guard snapshot.url != nil else { return }
-        if usesNativePlayer { startFallback(restoring: true, subtitle: url) }
-        else { fallback?.loadSubtitle(url) }
+        guard snapshot.url != nil, url.isFileURL else { return }
+        if ["srt", "vtt", "ass", "ssa"].contains(url.pathExtension.lowercased()) {
+            externalSubtitle = url
+            selectSubtitle(1_000_000)
+        } else if usingFallback { fallback?.loadSubtitle(url) }
     }
 
     private func publishNative() {
-        guard usesNativePlayer, let item = nativePlayer.currentItem else { return }
+        guard usesNativePlayer, !nativeRestoring, let item = nativePlayer.currentItem else { return }
         let duration = item.duration.seconds
         let position = nativePlayer.currentTime().seconds
         snapshot.duration = duration.isFinite ? max(0, Int64(duration * 1000)) : 0
@@ -242,10 +337,98 @@ final class PlayerEngine {
                 if item.currentMediaSelection.selectedMediaOption(in: group) === option { snapshot.subtitleID = id }
             }
         }
+        publishSnapshot()
+    }
+
+    private func installInfo(_ info: MediaInfo) {
+        mediaInfo = info
+        if info.width > 0 && info.height > 0 { captionOverlay.aspect = CGFloat(info.width) / CGFloat(info.height) }
+        guard externalSubtitle == nil else { publishSnapshot(); return }
+        var index = info.subtitles.firstIndex { $0.isDefault }
+        if let group = selectionGroup, let item = nativePlayer.currentItem, let option = item.currentMediaSelection.selectedMediaOption(in: group) {
+            index = group.options.firstIndex { $0 === option }
+        } else if snapshot.subtitleID != -1 { index = originalTracks.filter { $0.id != -1 }.firstIndex { $0.id == snapshot.subtitleID } ?? index }
+        selectSubtitle(index.flatMap { info.subtitles.indices.contains($0) ? info.subtitles[$0].id : nil } ?? -1)
+    }
+
+    private func publishSnapshot() {
+        if let info = mediaInfo {
+            snapshot.subtitleTracks = [SubtitleTrack(id: -1, title: "off")] + info.subtitles.map { SubtitleTrack(id: $0.id, title: $0.title) }
+        }
+        if let externalSubtitle {
+            if !snapshot.subtitleTracks.contains(where: { $0.id == -1 }) { snapshot.subtitleTracks.insert(SubtitleTrack(id: -1, title: "off"), at: 0) }
+            snapshot.subtitleTracks.removeAll { $0.id == 1_000_000 }
+            snapshot.subtitleTracks.append(SubtitleTrack(id: 1_000_000, title: externalSubtitle.lastPathComponent))
+        }
+        if mediaInfo != nil || externalSubtitle != nil { snapshot.subtitleID = selectedSubtitle }
+        snapshot.subtitleDelay = Int64(subtitleDelay * 1_000_000)
+        captionOverlay.text = usesNativePlayer && bridge != nil ? "" : captionStore.text(at: Double(snapshot.position) / 1000)
         onUpdate?(snapshot)
     }
 
+    private func applyNativeCaptionStyle(_ item: AVPlayerItem) {
+        let color: [Double] = subtitleStyle.color == 0xFFFF00 ? [1, 1, 1, 0] : [1, 1, 1, 1]
+        if let rule = AVTextStyleRule(textMarkupAttributes: [
+            kCMTextMarkupAttribute_FontFamilyName as String: SubtitleStyle.fontName,
+            kCMTextMarkupAttribute_ForegroundColorARGB as String: color,
+            kCMTextMarkupAttribute_BaseFontSizePercentageRelativeToVideoHeight as String: Double(subtitleStyle.size) / 7.2,
+            kCMTextMarkupAttribute_CharacterEdgeStyle as String: kCMTextMarkupCharacterEdgeStyle_DropShadow,
+            kCMTextMarkupAttribute_OrthogonalLinePositionPercentageRelativeToWritingDirection as String: 100 - Double(subtitleStyle.margin) / 7.2,
+        ]) { item.textStyleRules = [rule] }
+    }
+
+    private func updateNativeSelection() {
+        guard let group = selectionGroup, let item = nativePlayer.currentItem else { return }
+        if bridge != nil { item.select(selectedSubtitle == -1 ? nil : group.options.first, in: group) }
+        else if mediaInfo != nil || externalSubtitle != nil {
+            if let index = mediaInfo?.subtitles.firstIndex(where: { $0.id == selectedSubtitle && !$0.text }), group.options.indices.contains(index) { item.select(group.options[index], in: group) }
+            else { item.select(nil, in: group) }
+        }
+    }
+
+    func prepareAirPlay(completion: @escaping (Result<Void, Error>) -> Void) {
+        if airplayReady { completion(.success(())); return }
+        guard let source = snapshot.url, airplayCompletion == nil else { return }
+        airplayCompletion = completion
+        let request = generation
+        airplayTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let info: MediaInfo
+                if let existing = mediaInfo { info = existing } else { info = try await tools.inspect(source) }
+                guard !Task.isCancelled, generation == request else { return }
+                let stream = try AirPlayBridge(source: source, info: info, tools: tools, captions: captionStore)
+                bridge = stream
+                let url = try await stream.start(at: Double(snapshot.position) / 1000)
+                let asset = AVURLAsset(url: url)
+                let group = try await asset.loadMediaSelectionGroup(for: .legible)
+                guard !Task.isCancelled, generation == request else { stream.stop(); return }
+                startNative(asset: asset, hasVideo: info.video != nil, group: group, position: snapshot.position, prepared: true)
+            } catch {
+                guard generation == request else { return }
+                bridge?.stop(); bridge = nil; bridgeReady = false
+                finishAirPlay(.failure(error))
+            }
+        }
+    }
+
+    private func finishAirPlay(_ result: Result<Void, Error>) {
+        let callback = airplayCompletion
+        airplayCompletion = nil
+        callback?(result)
+    }
+
     func close() {
+        inspectionTask?.cancel(); inspectionTask = nil
+        subtitleTask?.cancel(); subtitleTask = nil
+        airplayTask?.cancel(); airplayTask = nil
+        bridge?.stop(); bridge = nil; bridgeReady = false
+        previousBridge?.stop(); previousBridge = nil
+        finishAirPlay(.failure(CancellationError()))
+        continueAirPlay = false
+        mediaInfo = nil; externalSubtitle = nil; selectedSubtitle = -1
+        captionStore.update(cues: [], enabled: false)
+        captionOverlay.text = ""
         loadTask?.cancel()
         loadTask = nil
         generation = UUID()
