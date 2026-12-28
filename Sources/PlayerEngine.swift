@@ -12,6 +12,7 @@ struct PlaybackSnapshot {
     var subtitleTracks: [SubtitleTrack] = []
     var subtitleID: Int32 = -1
     var subtitleDelay: Int64 = 0
+    var requestID: UUID?
 }
 
 final class PlayerEngine {
@@ -61,7 +62,7 @@ final class PlayerEngine {
         let request = generation
         stopNative()
         fallback?.stop()
-        snapshot = PlaybackSnapshot(url: url, phase: .loading)
+        snapshot = PlaybackSnapshot(url: url, phase: .loading, requestID: request)
         wantsToPlay = true
         ended = false
         usesNativePlayer = false
@@ -112,8 +113,9 @@ final class PlayerEngine {
             }
         }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
-            self?.ended = true
-            self?.publishNative()
+            guard let self, usesNativePlayer, nativePlayer.currentItem === item else { return }
+            ended = true
+            publishNative()
         }
     }
 
@@ -128,7 +130,7 @@ final class PlayerEngine {
     private func startFallback(restoring: Bool = false, subtitle: URL? = nil) {
         guard let url = snapshot.url else { return }
         let position = restoring ? snapshot.position : 0
-        let paused = restoring ? snapshot.phase == .paused : !wantsToPlay
+        let paused = !wantsToPlay
         let subtitleIndex = restoring && subtitle == nil ? Int(snapshot.subtitleID) - 1 : nil
         usesNativePlayer = false
         usingFallback = true
@@ -138,7 +140,7 @@ final class PlayerEngine {
         if fallback == nil {
             let engine = VLCPlaybackEngine(videoView: fallbackSurface, pluginDirectory: pluginDirectory, subtitleStyle: subtitleStyle)
             engine.onUpdate = { [weak self] state in
-                guard let self, usingFallback, state.url == snapshot.url else { return }
+                guard let self, usingFallback, state.url == snapshot.url, state.requestID == generation else { return }
                 snapshot = state
                 onUpdate?(state)
             }
@@ -146,10 +148,11 @@ final class PlayerEngine {
         }
         fallback?.setRate(rate)
         fallback?.setVolume(volume, muted: muted)
-        fallback?.load(url, position: position, paused: paused, subtitle: subtitle, subtitleIndex: subtitleIndex, style: subtitleStyle, delay: subtitleDelay)
+        fallback?.load(url, position: position, paused: paused, subtitle: subtitle, subtitleIndex: subtitleIndex, style: subtitleStyle, delay: subtitleDelay, requestID: generation)
     }
 
     func toggle() {
+        guard snapshot.url != nil else { return }
         if !usesNativePlayer && !usingFallback { wantsToPlay.toggle(); return }
         guard usesNativePlayer else { fallback?.toggle(); return }
         if ended {
@@ -201,6 +204,7 @@ final class PlayerEngine {
     }
 
     func loadSubtitle(_ url: URL) {
+        guard snapshot.url != nil else { return }
         if usesNativePlayer { startFallback(restoring: true, subtitle: url) }
         else { fallback?.loadSubtitle(url) }
     }
@@ -225,11 +229,24 @@ final class PlayerEngine {
         onUpdate?(snapshot)
     }
 
-    func shutDown(completion: @escaping () -> Void) {
+    func close() {
         loadTask?.cancel()
+        loadTask = nil
+        generation = UUID()
         usesNativePlayer = false
         usingFallback = false
+        wantsToPlay = false
+        ended = false
         stopNative()
+        fallback?.close()
+        nativeSurface.isHidden = true
+        fallbackSurface.isHidden = true
+        snapshot = PlaybackSnapshot(requestID: generation)
+        onUpdate?(snapshot)
+    }
+
+    func shutDown(completion: @escaping () -> Void) {
+        close()
         if let timeObserver { nativePlayer.removeTimeObserver(timeObserver); self.timeObserver = nil }
         if let fallback { fallback.shutDown(completion: completion) } else { DispatchQueue.main.async(execute: completion) }
     }

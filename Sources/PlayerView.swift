@@ -1,7 +1,7 @@
 import AppKit
 import AVKit
 
-final class PlayerView: NSView, AVRoutePickerViewDelegate {
+final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValidations {
     let videoView = NSView()
     private(set) var session = PlaybackSession()
     private(set) var snapshot = PlaybackSnapshot()
@@ -59,7 +59,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         engine = PlayerEngine(videoView: videoView, pluginDirectory: pluginDirectory, subtitleStyle: SubtitleStyle(preferences: preferences))
         engine.onUpdate = { [weak self] in self?.update($0) }
         volumeSlider.doubleValue = 50
-        routePicker.player = engine.nativePlayer
+        updateRoutePicker()
         engine.setVolume(volumeSlider.integerValue, muted: preferences.bool(forKey: "muted"))
         applySettings()
         updateMuteIcon()
@@ -71,7 +71,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         visibility.onHide = { [weak self] in
             guard let self, window?.isKeyWindow == true, snapshot.hasVideo, settingsOverlay.isHidden else { return }
             let point = convert(window!.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(point) { NSCursor.setHiddenUntilMouseMoves(true) }
+            if bounds.contains(point) && !pointerControls.contains(where: { self.convert($0.bounds, from: $0).contains(point) }) { NSCursor.setHiddenUntilMouseMoves(true) }
         }
     }
 
@@ -113,7 +113,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         backButton.frame = NSRect(x: 0, y: 0, width: 32, height: 32)
         playButton.frame = NSRect(x: 40, y: 0, width: 32, height: 32)
         forwardButton.frame = NSRect(x: 80, y: 0, width: 32, height: 32)
-        routePicker.frame = NSRect(x: seek.frame.maxX - 32, y: 0, width: 32, height: 32)
+        routePicker.frame = NSRect(x: timelineBackdrop.frame.maxX - 32, y: 0, width: 32, height: 32)
         volumeDock.frame = NSRect(x: bounds.width - 55, y: bounds.midY - 80, width: 30, height: 160)
         volumeSlider.frame = NSRect(x: 7, y: 36, width: 16, height: 120)
         muteButton.frame = NSRect(x: 1, y: 0, width: 28, height: 28)
@@ -123,8 +123,10 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
     }
 
     func open(_ urls: [URL]) {
-        guard !urls.isEmpty else { return }
-        session.replace(with: urls)
+        var candidate = PlaybackSession()
+        candidate.replace(with: urls)
+        guard candidate.current != nil else { return }
+        session = candidate
         loadCurrent()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -159,6 +161,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
             if session.advance(by: 1) != nil { loadCurrent(); return }
         }
         let playing = snapshot.phase == .playing
+        playButton.isEnabled = snapshot.url != nil
         playButton.image = NSImage(systemSymbolName: playing ? "pause.fill" : "play.fill", accessibilityDescription: playing ? "pause" : "play")
         playButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
         playButton.toolTip = playing ? "pause (space)" : "play (space)"
@@ -173,6 +176,10 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         if session.current != nil { hint.stringValue = snapshot.phase == .failed ? "unable to play this file. open another file with ⌘o." : snapshot.phase == .loading ? "opening…" : "audio" }
         settingsController.updateTracks(snapshot)
         visibility.setActive(snapshot.url != nil && snapshot.phase != .failed)
+        updateRoutePicker()
+    }
+
+    private func updateRoutePicker() {
         routePicker.player = engine.usesNativePlayer ? engine.nativePlayer : nil
         routePicker.alphaValue = engine.usesNativePlayer ? 1 : 0.35
         routePicker.toolTip = engine.usesNativePlayer ? "airplay" : "airplay is unavailable for this file"
@@ -337,8 +344,10 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         panel.title = "load subtitles"
         panel.prompt = "load"
         panel.canChooseDirectories = false
+        let requestID = snapshot.requestID
         panel.beginSheetModal(for: window) { [weak self] response in
-            if response == .OK, let url = panel.url { self?.engine.loadSubtitle(url) }
+            guard let self, snapshot.requestID == requestID, session.current != nil else { return }
+            if response == .OK, let url = panel.url { engine.loadSubtitle(url) }
         }
         if let content = panel.contentView { FeatherAppearance.apply(to: content) }
     }
@@ -374,6 +383,28 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
         muteButton.setAccessibilityLabel(muted ? "unmute" : "mute")
     }
 
+    @objc func closeCurrentMedia() {
+        session.replace(with: [])
+        handledEnd = false
+        settingsOverlay.isHidden = true
+        timelineHover.isHidden = true
+        heading.stringValue = "feather"
+        hint.stringValue = "drop a file or press ⌘o"
+        filename.attributedStringValue = FeatherAppearance.overlayText("feather", size: 11)
+        filename.toolTip = nil
+        window?.title = "feather"
+        window?.makeFirstResponder(nil)
+        NSCursor.setHiddenUntilMouseMoves(false)
+        engine.close()
+        visibility.setActive(false)
+        visibility.resume()
+        needsLayout = true
+    }
+
+    func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        item.action == #selector(closeCurrentMedia) ? session.current != nil : true
+    }
+
     @objc func togglePlayback() { guard session.current != nil else { return }; engine.toggle() }
     @objc func backFiveSeconds() { engine.seek(to: snapshot.position - 5000) }
     @objc func forwardFiveSeconds() { engine.seek(to: snapshot.position + 5000) }
@@ -388,6 +419,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
     @objc func showSettings() {
         guard settingsOverlay.isHidden else { return }
         settingsController.refresh(snapshot)
+        NSCursor.setHiddenUntilMouseMoves(false)
         settingsOverlay.isHidden = false
         visibility.suspend()
         timelineHover.isHidden = true
@@ -450,7 +482,6 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate {
                 }
             case .keyDown:
                 if event.modifierFlags.contains(.command) || NSApp.modalWindow != nil { return event }
-                if window?.firstResponder is NSSlider { return event }
                 switch event.charactersIgnoringModifiers?.lowercased() {
                 case " ": if !event.isARepeat { togglePlayback() }; return nil
                 case "m": if !event.isARepeat { toggleMute() }; return nil

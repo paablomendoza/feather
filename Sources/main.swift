@@ -9,6 +9,9 @@ final class FeatherApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") {
+            NSApp.applicationIconImage = NSImage(contentsOf: iconURL)
+        }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 540), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         window.title = "feather"
         window.titleVisibility = .hidden
@@ -74,6 +77,7 @@ final class FeatherApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
         let fileItem = NSMenuItem()
         let fileMenu = NSMenu(title: "file")
         fileMenu.addItem(withTitle: "open…", action: #selector(openPanel), keyEquivalent: "o").target = self
+        fileMenu.addItem(withTitle: "close current media", action: #selector(PlayerView.closeCurrentMedia), keyEquivalent: "").target = player
         fileMenu.addItem(withTitle: "close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileItem.submenu = fileMenu
         menu.addItem(fileItem)

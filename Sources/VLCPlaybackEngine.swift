@@ -8,6 +8,7 @@ final class VLCPlaybackEngine {
     private var player: OpaquePointer?
     private var timer: DispatchSourceTimer?
     private var url: URL?
+    private var requestID: UUID?
     private var volume: Int32 = 50
     private var muted = false
     private var rate: Float = 1
@@ -37,8 +38,9 @@ final class VLCPlaybackEngine {
         }
     }
 
-    func load(_ url: URL, position: Int64 = 0, paused: Bool = false, subtitle: URL? = nil, subtitleIndex: Int? = nil, style: SubtitleStyle? = nil, delay: Double = 0) {
+    func load(_ url: URL, position: Int64 = 0, paused: Bool = false, subtitle: URL? = nil, subtitleIndex: Int? = nil, style: SubtitleStyle? = nil, delay: Double = 0, requestID: UUID = UUID()) {
         queue.async { [self] in
+            self.requestID = requestID
             if let style, style != subtitleStyle {
                 subtitleStyle = style
                 releasePlayer()
@@ -182,6 +184,22 @@ final class VLCPlaybackEngine {
         }
     }
 
+    func close() {
+        queue.async { [self] in
+            if let player { libvlc_media_player_stop(player) }
+            url = nil
+            requestID = nil
+            restore = nil
+            restoringState = nil
+            externalSubtitle = nil
+            pendingSubtitleID = nil
+            pendingSubtitleIndex = nil
+            desiredPaused = true
+            decodedMedia = false
+            videoDetected = false
+        }
+    }
+
     func shutDown(completion: @escaping () -> Void) {
         queue.async { [self] in
             timer?.cancel()
@@ -192,7 +210,7 @@ final class VLCPlaybackEngine {
     }
 
     private func publishFailure() {
-        let snapshot = PlaybackSnapshot(url: url, phase: .failed)
+        let snapshot = PlaybackSnapshot(url: url, phase: .failed, requestID: requestID)
         DispatchQueue.main.async { [weak self] in self?.onUpdate?(snapshot) }
     }
 
@@ -254,7 +272,8 @@ final class VLCPlaybackEngine {
             seekable: libvlc_media_player_is_seekable(player) != 0,
             hasVideo: videoDetected,
             subtitleTracks: subtitleTracks, subtitleID: libvlc_video_get_spu(player),
-            subtitleDelay: libvlc_video_get_spu_delay(player)
+            subtitleDelay: libvlc_video_get_spu_delay(player),
+            requestID: requestID
         )
         DispatchQueue.main.async { [weak self] in self?.onUpdate?(snapshot) }
     }
