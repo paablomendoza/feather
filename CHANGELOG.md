@@ -1,5 +1,11 @@
 # changes
 
+## 0.6.1
+
+- keep controls visible while hovered; use a 1 second inactivity timeout elsewhere.
+- correct vertical volume orientation: 0 at the bottom, 100 at the top.
+- use the same white tone for all controls.
+
 ## 0.6.0
 
 - media controls now fade with pointer activity and stay hidden behind settings.

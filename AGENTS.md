@@ -3,8 +3,8 @@
 native macOS app: swift, appkit, avfoundation and avkit. the target is macOS 13. there is no xcode project; build with `bash scripts/build.sh` and test with `bash scripts/test.sh`.
 
 - use the same AVPlayer for native playback, video and AVRoutePickerView. keep libvlc as fallback for unsupported files and external subtitles. do not replace the working fallback or add dependencies without a request.
-- keep app-owned text lowercase and in english, with helvetica. preserve file paths and subtitle content. the accent is `#0f3040`.
-- hide all media chrome after 0.125 s of pointer inactivity; reveal it after a 0.1 s delay. use 0.1 s fades. keep controls available while dragging or choosing an airplay route.
+- keep app-owned text lowercase and in english, with helvetica. preserve file paths and subtitle content. all controls share the same white tone.
+- hide all media chrome after 1 s of pointer inactivity outside controls; reveal it after a 0.1 s delay. use 0.1 s fades. keep controls visible while the pointer is over any control, while dragging or while choosing an airplay route.
 - settings hides the media chrome until it closes. its background is 75% opaque; control surfaces are 55%. an outside click closes settings and must not affect playback.
 - timeline length stays unchanged. play, back and forward are 32 pt squares with 8 pt gaps. back and forward seek 5 seconds. time is hover-only, with spaces around `/`.
 - volume starts at 50%. its vertical fill and knob must match the value from bottom (0) to top (100).

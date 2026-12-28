@@ -17,7 +17,7 @@ the script produces the app and a zip in `dist/`. set `VLC_APP` if VLC is instal
 
 compatible files play through AVPlayer, shared with the native airplay picker. libvlc handles files that AVPlayer cannot open, and external subtitle files. airplay is unavailable while the fallback engine is active. airplay requires a compatible receiver.
 
-the app opens local files only. multiple files play in order. volume starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
+the app opens local files only. multiple files play in order. volume runs from 0 at the bottom to 100 at the top and starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
 
 | shortcut | action |
 | --- | --- |
@@ -30,7 +30,7 @@ the app opens local files only. multiple files play in order. volume starts at 5
 | ⌘, | settings |
 | escape | close settings / leave full screen |
 
-controls fade out after 0.125 s without pointer activity. pointer movement reveals them after a 0.1 s delay. opening settings hides all media controls; closing it restores them. time appears over the timeline as `0:43 / 2:00:49`.
+controls fade out after 1 s without pointer activity, except while the pointer is over a control. pointer movement reveals them after a 0.1 s delay. opening settings hides all media controls; closing it restores them. time appears over the timeline as `0:43 / 2:00:49`.
 
 settings includes playback speed, repeat, always on top, subtitle tracks, external subtitles and text styling. applying subtitle styles may switch native playback to libvlc. plain-text subtitles support the custom styles; image subtitles and authored ASS styles can retain their own appearance.
 
