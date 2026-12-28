@@ -57,6 +57,7 @@ final class PlayerEngine {
     }
 
     func load(_ url: URL) {
+        guard MediaFiles.accepts(url) else { return }
         loadTask?.cancel()
         generation = UUID()
         let request = generation

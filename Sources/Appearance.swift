@@ -29,7 +29,13 @@ final class FeatherButton: NSButton {
     private var hovering = false
     private var pressing = false
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) }
-    override var isEnabled: Bool { didSet { if !isEnabled { hovering = false }; feedback() } }
+    override var isEnabled: Bool {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            if !isEnabled { hovering = false; pressing = false }
+            feedback()
+        }
+    }
 
     override func updateTrackingAreas() {
         if let hoverArea { removeTrackingArea(hoverArea) }
@@ -40,6 +46,11 @@ final class FeatherButton: NSButton {
     }
     override func mouseEntered(with event: NSEvent) { hovering = isEnabled; feedback() }
     override func mouseExited(with event: NSEvent) { hovering = false; feedback() }
+    override func highlight(_ flag: Bool) {
+        super.highlight(flag)
+        pressing = flag
+        feedback()
+    }
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         pressing = true
@@ -52,11 +63,11 @@ final class FeatherButton: NSButton {
         guard let layer else { return }
         let pressed = pressing && isEnabled
         let hovered = hovering && isEnabled
-        let color = NSColor(white: pressed ? 0.28 : hovered ? 0.21 : 0.16, alpha: pressed ? 0.75 : hovered ? 0.65 : 0.55).cgColor
+        let color = NSColor(white: pressed ? 0.42 : hovered ? 0.30 : 0.16, alpha: pressed ? 0.75 : hovered ? 0.65 : 0.55).cgColor
         let animation = CABasicAnimation(keyPath: "backgroundColor")
         animation.fromValue = layer.presentation()?.backgroundColor ?? layer.backgroundColor
         animation.toValue = color
-        animation.duration = pressed ? 0.10 : 0.24
+        animation.duration = pressed ? 0.12 : hovered ? 0.30 : 0.40
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         CATransaction.begin()
         CATransaction.setDisableActions(true)

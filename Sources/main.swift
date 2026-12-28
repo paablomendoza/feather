@@ -56,6 +56,7 @@ final class FeatherApplication: NSObject, NSApplicationDelegate, NSWindowDelegat
         panel.prompt = "open"
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = true
+        panel.allowedContentTypes = MediaFiles.contentTypes
         panel.beginSheetModal(for: window) { [weak self] response in
             if response == .OK { self?.player.open(panel.urls) }
         }

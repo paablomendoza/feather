@@ -180,7 +180,8 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     }
 
     private func updateRoutePicker() {
-        routePicker.player = engine.usesNativePlayer ? engine.nativePlayer : nil
+        let player = engine.usesNativePlayer ? engine.nativePlayer : nil
+        if routePicker.player !== player { routePicker.player = player }
         routePicker.alphaValue = engine.usesNativePlayer ? 1 : 0.35
         routePicker.toolTip = engine.usesNativePlayer ? "airplay" : "airplay is unavailable for this file"
         routePicker.subviews.compactMap { $0 as? NSControl }.forEach { $0.isEnabled = engine.usesNativePlayer }
@@ -293,8 +294,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
             timelineHover.isHidden = true
             return
         }
-        let position = Int64(Double(snapshot.duration) * Double(fraction))
-        timelineTime.stringValue = "\(playbackTime(position)) / \(playbackTime(snapshot.duration))"
+        timelineTime.stringValue = "\(playbackTime(snapshot.position)) / \(playbackTime(snapshot.duration))"
         let width = ceil(timelineTime.intrinsicContentSize.width) + 16
         let x = min(playbackControls.bounds.width - width, max(0, seek.frame.minX + fraction * seek.frame.width - width / 2))
         timelineHover.frame = NSRect(x: x, y: timelineBackdrop.frame.maxY + 8, width: width, height: 28)
@@ -511,6 +511,8 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) { visibility.hold(false) }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard urls.contains(where: MediaFiles.accepts) else { return [] }
         layer?.borderColor = FeatherAppearance.gray.cgColor
         layer?.borderWidth = 1
         return .copy
@@ -519,7 +521,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         layer?.borderWidth = 0
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard !urls.isEmpty else { return false }
+        guard urls.contains(where: MediaFiles.accepts) else { return false }
         open(urls)
         return true
     }
