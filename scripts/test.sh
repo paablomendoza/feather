@@ -15,6 +15,10 @@ ffmpeg -hide_banner -loglevel error -i "$fixtures/video.mp4" -c copy -y "$fixtur
 ffmpeg -hide_banner -loglevel error -i "$fixtures/video.mp4" -an -c:v libvpx -y "$fixtures/video.webm"
 ffmpeg -hide_banner -loglevel error -i "$fixtures/video.mp4" -an -c:v mpeg4 -y "$fixtures/video.avi"
 printf 'Not a media file.' > "$fixtures/invalid.bin"
+cp "$fixtures/invalid.bin" "$fixtures/invalid.mp4"
+for name in image.png image.jpg image.gif document.pdf; do
+  cp "$fixtures/invalid.bin" "$fixtures/$name"
+done
 cat > "$fixtures/captions.srt" <<'SRT'
 1
 00:00:00,000 --> 00:00:08,000

@@ -27,7 +27,7 @@ plugins=(
   avcodec videotoolbox dav1d aom vpx theora flac vorbis opus mpg123 mad faad
   araw adpcm g711 lpcm speex tta rawaud rawvideo cdg gme mod sid
   mp4 mkv avi asf ogg wav aiff caf au flacsys es h26x mpgv ps ts
-  rawdv rawvid mjpeg nsv nuv real voc xa smf image jpeg png
+  rawdv rawvid mjpeg nsv nuv real voc xa smf
   packetizer_a52 packetizer_av1 packetizer_copy packetizer_dirac packetizer_dts
   packetizer_flac packetizer_h264 packetizer_hevc packetizer_mlp
   packetizer_mpeg4audio packetizer_mpeg4video packetizer_mpegaudio packetizer_mpegvideo packetizer_vc1
