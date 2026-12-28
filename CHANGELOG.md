@@ -1,5 +1,11 @@
 # changes
 
+## 0.7.1
+
+- add subtle hover and press feedback to buttons, with 0.22 second control fades.
+- use the macOS caption font, a black shadow, and white/yellow subtitle choices.
+- fix replay after reaching the end of a native file.
+
 ## 0.7.0
 
 - add file → close current media, returning to the empty player.

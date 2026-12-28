@@ -36,7 +36,7 @@ the app opens local files only. multiple files play in order. volume runs from 0
 
 controls fade out after 1 s without pointer activity, except while the pointer is over a control. pointer movement reveals them after a 0.1 s delay. opening settings hides all media controls; closing it restores them. time appears over the timeline as `0:43 / 2:00:49`.
 
-settings includes playback speed, repeat, always on top, subtitle tracks, external subtitles and text styling. applying subtitle styles may switch native playback to libvlc. plain-text subtitles support the custom styles; image subtitles and authored ASS styles can retain their own appearance.
+settings includes playback speed, repeat, always on top, subtitle tracks, external subtitles and text styling. captions use the macOS caption font with white or yellow text and a black shadow. libvlc approximates the native appearance; authored subtitle styles may differ. applying subtitle styles may switch native playback to libvlc. image subtitles and authored ASS styles can retain their own appearance.
 
 ## tests
 
