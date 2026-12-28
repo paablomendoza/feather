@@ -1,5 +1,13 @@
 # changes
 
+## 0.7.0
+
+- add file → close current media, returning to the empty player.
+- add a monochrome feather app icon.
+- align airplay with the right edge of the timeline background.
+- ignore stale playback updates after closing or reopening files.
+- keep keyboard shortcuts working after using a slider.
+
 ## 0.6.1
 
 - keep controls visible while hovered; use a 1 second inactivity timeout elsewhere.

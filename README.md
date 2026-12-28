@@ -1,5 +1,7 @@
 # feather
 
+<img src="Resources/AppIcon.png" width="96" alt="feather icon">
+
 a small macOS media player. open a file from finder, drop it onto the window, or press ⌘o.
 
 ## build
@@ -16,6 +18,8 @@ the script produces the app and a zip in `dist/`. set `VLC_APP` if VLC is instal
 ## playback
 
 compatible files play through AVPlayer, shared with the native airplay picker. libvlc handles files that AVPlayer cannot open, and external subtitle files. airplay is unavailable while the fallback engine is active. airplay requires a compatible receiver.
+
+`file → close current media` stops playback and returns to the empty player without closing its window.
 
 the app opens local files only. multiple files play in order. volume runs from 0 at the bottom to 100 at the top and starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
 
@@ -41,5 +45,7 @@ bash scripts/test.sh
 ```
 
 requires ffmpeg to generate silent fixtures. tests cover playback, seeking, volume, visibility timing, settings, queue transitions, subtitles, error recovery and native full screen. run them in a macOS desktop session without interacting with the test window.
+
+regenerate the app icon with `xcrun swift scripts/generate-icon.swift`.
 
 see [THIRD_PARTY.md](THIRD_PARTY.md) for libvlc attribution and distribution notes.
