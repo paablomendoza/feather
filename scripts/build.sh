@@ -45,11 +45,14 @@ for plugin in "${plugins[@]}"; do
   if [[ -f "$source" ]]; then cp "$source" "$app/Contents/MacOS/plugins/"; fi
 done
 
+bash scripts/build-media-tools.sh "$app"
+
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path .build/module-cache \
   -import-objc-header Sources/LibVLC.h -I "$vlc_root/include" \
   -L "$vlc_root/lib" -lvlc -Xlinker -rpath -Xlinker @executable_path/lib \
   Sources/Appearance.swift Sources/PlayerSettings.swift Sources/PlaybackSession.swift \
+  Sources/MediaTools.swift Sources/Captions.swift Sources/AirPlayBridge.swift \
   Sources/VLCPlaybackEngine.swift Sources/PlayerEngine.swift Sources/ControlsVisibility.swift Sources/SettingsController.swift Sources/SettingsOverlay.swift Sources/PlayerView.swift Sources/main.swift \
   -o "$app/Contents/MacOS/feather"
 

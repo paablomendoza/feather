@@ -24,12 +24,15 @@ cat > "$fixtures/captions.srt" <<'SRT'
 00:00:00,000 --> 00:00:08,000
 feather subtitle test
 SRT
+ffmpeg -hide_banner -loglevel error -i "$fixtures/video.mp4" -i "$fixtures/captions.srt" \
+  -c:v copy -c:a copy -c:s mov_text -disposition:s:0 default -y "$fixtures/embedded.mp4"
 
 vlc_root="${VLC_APP:-/Applications/VLC.app}/Contents/MacOS"
 xcrun swiftc -swift-version 5 -module-cache-path .build/module-cache \
   -import-objc-header Sources/LibVLC.h -I "$vlc_root/include" \
   -L "$vlc_root/lib" -lvlc -Xlinker -rpath -Xlinker "$PWD/dist/feather.app/Contents/MacOS/lib" \
   Sources/Appearance.swift Sources/PlayerSettings.swift Sources/PlaybackSession.swift \
+  Sources/MediaTools.swift Sources/Captions.swift Sources/AirPlayBridge.swift \
   Sources/VLCPlaybackEngine.swift Sources/PlayerEngine.swift Sources/ControlsVisibility.swift Sources/SettingsController.swift Sources/SettingsOverlay.swift Sources/PlayerView.swift Tests/main.swift \
   -o .build/FeatherTests
 .build/FeatherTests "$fixtures" "$PWD/dist/feather.app/Contents/MacOS/plugins" "$@"
