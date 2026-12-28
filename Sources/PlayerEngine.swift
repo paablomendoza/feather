@@ -77,7 +77,7 @@ final class PlayerEngine {
                 let videoTracks = try await asset.loadTracks(withMediaType: .video)
                 let group = try await asset.loadMediaSelectionGroup(for: .legible)
                 guard let self, !Task.isCancelled, generation == request else { return }
-                let customSubtitles = subtitleStyle.size != 28 || subtitleStyle.color != 0xDDDDDD || subtitleStyle.outline != 2 || subtitleStyle.margin != 28 || subtitleDelay != 0
+                let customSubtitles = subtitleStyle.size != 28 || subtitleStyle.color != 0xFFFFFF || subtitleStyle.outline != 2 || subtitleStyle.margin != 28 || subtitleDelay != 0
                 if playable && !(group?.options.isEmpty == false && customSubtitles) {
                     startNative(asset: asset, hasVideo: !videoTracks.isEmpty, group: group)
                 } else { startFallback() }
@@ -96,7 +96,11 @@ final class PlayerEngine {
         snapshot.hasVideo = hasVideo
         selectionGroup = group
         let item = AVPlayerItem(asset: asset)
-        if let rule = AVTextStyleRule(textMarkupAttributes: [kCMTextMarkupAttribute_FontFamilyName as String: "Helvetica"]) {
+        let captionColor: [Double] = subtitleStyle.color == 0xFFFF00 ? [1, 1, 1, 0] : [1, 1, 1, 1]
+        if let rule = AVTextStyleRule(textMarkupAttributes: [
+            kCMTextMarkupAttribute_FontFamilyName as String: SubtitleStyle.fontName,
+            kCMTextMarkupAttribute_ForegroundColorARGB as String: captionColor
+        ]) {
             item.textStyleRules = [rule]
         }
         nativePlayer.replaceCurrentItem(with: item)
@@ -114,6 +118,8 @@ final class PlayerEngine {
         }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self] _ in
             guard let self, usesNativePlayer, nativePlayer.currentItem === item else { return }
+            let duration = item.duration.seconds
+            guard duration.isFinite, nativePlayer.currentTime().seconds >= duration - 0.25 else { return }
             ended = true
             publishNative()
         }
@@ -156,10 +162,19 @@ final class PlayerEngine {
         if !usesNativePlayer && !usingFallback { wantsToPlay.toggle(); return }
         guard usesNativePlayer else { fallback?.toggle(); return }
         if ended {
-            ended = false
-            nativePlayer.seek(to: .zero)
+            let request = generation
             wantsToPlay = true
-        } else { wantsToPlay.toggle() }
+            nativePlayer.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+                DispatchQueue.main.async {
+                    guard let self, finished, self.usesNativePlayer, self.generation == request else { return }
+                    self.ended = false
+                    if self.wantsToPlay { self.nativePlayer.playImmediately(atRate: self.rate) }
+                    self.publishNative()
+                }
+            }
+            return
+        }
+        wantsToPlay.toggle()
         if wantsToPlay { nativePlayer.playImmediately(atRate: rate) } else { nativePlayer.pause() }
         publishNative()
     }

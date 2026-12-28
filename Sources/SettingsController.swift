@@ -39,7 +39,7 @@ final class SettingsController: NSViewController {
         tracks.target = self
         tracks.action = #selector(trackChanged)
         populate(size, items: [16, 20, 24, 28, 32, 36, 40, 48, 56, 72].map { ("\($0) px", $0) })
-        populate(color, items: [("light gray", 0xDDDDDD), ("gray", 0xAAAAAA), ("white", 0xB8B8B8)])
+        populate(color, items: [("white", 0xFFFFFF), ("yellow", 0xFFFF00)])
         populate(outline, items: [("off", 0), ("thin", 1), ("medium", 2), ("thick", 4), ("heavy", 6)])
         populate(margin, items: [0, 16, 28, 40, 60, 80, 120, 160, 200].map { ("\($0) px", $0) })
         delay.formatter = {

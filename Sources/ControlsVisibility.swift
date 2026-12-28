@@ -90,7 +90,7 @@ final class ControlsVisibility {
         let request = transition
         if show { views.forEach { $0.isHidden = false } }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.1
+            context.duration = 0.22
             context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
             views.forEach { $0.animator().alphaValue = show ? 1 : 0 }
         } completionHandler: { [weak self] in
