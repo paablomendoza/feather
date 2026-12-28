@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>feather</string>
+  <key>CFBundleDisplayName</key><string>feather</string>
+  <key>CFBundleIdentifier</key><string>app.feather.player</string>
+  <key>CFBundleExecutable</key><string>feather</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.6.1</string>
+  <key>CFBundleVersion</key><string>7</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key><array><string>en</string></array>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeName</key><string>media file</string>
+    <key>CFBundleTypeRole</key><string>Viewer</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key><array>
+      <string>public.audio</string><string>public.movie</string>
+      <string>org.matroska.mkv</string><string>org.webmproject.webm</string>
+      <string>org.xiph.ogg</string><string>org.xiph.flac</string>
+      <string>com.microsoft.windows-media-wmv</string><string>com.microsoft.windows-media-wma</string>
+      <string>com.adobe.flash.video</string>
+    </array>
+  </dict></array>
+  <key>UTImportedTypeDeclarations</key><array>
+    <dict><key>UTTypeIdentifier</key><string>org.matroska.mkv</string><key>UTTypeConformsTo</key><array><string>public.movie</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>mkv</string><string>mka</string></array></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>org.webmproject.webm</string><key>UTTypeConformsTo</key><array><string>public.movie</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>webm</string></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>org.xiph.ogg</string><key>UTTypeConformsTo</key><array><string>public.audiovisual-content</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>ogg</string><string>oga</string><string>ogv</string><string>opus</string></array></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>org.xiph.flac</string><key>UTTypeConformsTo</key><array><string>public.audio</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>flac</string></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>com.microsoft.windows-media-wmv</string><key>UTTypeConformsTo</key><array><string>public.movie</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>wmv</string></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>com.microsoft.windows-media-wma</string><key>UTTypeConformsTo</key><array><string>public.audio</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>wma</string></dict></dict>
+    <dict><key>UTTypeIdentifier</key><string>com.adobe.flash.video</string><key>UTTypeConformsTo</key><array><string>public.movie</string></array><key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><string>flv</string></dict></dict>
+  </array>
+</dict></plist>
