@@ -16,6 +16,7 @@ fi
 
 mkdir -p .build/module-cache "$app/Contents/MacOS/lib" "$app/Contents/MacOS/plugins" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/Info.plist"
+cp Resources/AppIcon.icns "$app/Contents/Resources/"
 cp THIRD_PARTY.md "$app/Contents/Resources/"
 cp -P "$vlc_root"/lib/*.dylib "$app/Contents/MacOS/lib/"
 
