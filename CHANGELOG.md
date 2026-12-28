@@ -1,5 +1,12 @@
 # changes
 
+## 0.7.2
+
+- show elapsed playback time on timeline hover, independent of the pointer position.
+- accept only readable local audio and video files across all entry points.
+- keep the airplay player attached between playback progress updates.
+- make button hover and press feedback clearer; fade controls in over 0.45 seconds and out over 0.55 seconds.
+
 ## 0.7.1
 
 - add subtle hover and press feedback to buttons, with 0.22 second control fades.

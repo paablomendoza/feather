@@ -21,7 +21,7 @@ compatible files play through AVPlayer, shared with the native airplay picker. l
 
 `file → close current media` stops playback and returns to the empty player without closing its window.
 
-the app opens local files only. multiple files play in order. volume runs from 0 at the bottom to 100 at the top and starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
+the app accepts readable local audio and video files. images, documents, folders and playlists are ignored. multiple files play in order. volume runs from 0 at the bottom to 100 at the top and starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
 
 | shortcut | action |
 | --- | --- |
@@ -34,7 +34,7 @@ the app opens local files only. multiple files play in order. volume runs from 0
 | ⌘, | settings |
 | escape | close settings / leave full screen |
 
-controls fade out after 1 s without pointer activity, except while the pointer is over a control. pointer movement reveals them after a 0.1 s delay. opening settings hides all media controls; closing it restores them. time appears over the timeline as `0:43 / 2:00:49`.
+controls fade out over 0.55 s after 1 s without pointer activity, except while the pointer is over a control. pointer movement reveals them over 0.45 s after a 0.1 s delay. opening settings hides all media controls; closing it restores them. actual elapsed time appears on timeline hover as `0:43 / 2:00:49`.
 
 settings includes playback speed, repeat, always on top, subtitle tracks, external subtitles and text styling. captions use the macOS caption font with white or yellow text and a black shadow. libvlc approximates the native appearance; authored subtitle styles may differ. applying subtitle styles may switch native playback to libvlc. image subtitles and authored ASS styles can retain their own appearance.
 
