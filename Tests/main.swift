@@ -19,6 +19,27 @@ func findView(_ identifier: String, in root: NSView) -> NSView? {
     if root.identifier?.rawValue == identifier { return root }
     return root.subviews.lazy.compactMap { findView(identifier, in: $0) }.first
 }
+func waitForLegibleGroup(_ item: AVPlayerItem) throws -> AVMediaSelectionGroup? {
+    var completed = false
+    var group: AVMediaSelectionGroup?
+    Task { @MainActor in
+        group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
+        completed = true
+    }
+    try waitUntil("native WebVTT rendition", timeout: 10) { completed }
+    return group
+}
+
+func fetch(_ url: URL) throws -> (Data, HTTPURLResponse) {
+    var result: Result<(Data, URLResponse), Error>?
+    Task { @MainActor in
+        do { result = .success(try await URLSession.shared.data(from: url)) }
+        catch { result = .failure(error) }
+    }
+    try waitUntil("local stream HTTP response", timeout: 15) { result != nil }
+    let (data, response) = try result!.get()
+    return (data, response as! HTTPURLResponse)
+}
 func click(_ point: NSPoint, in view: NSView) {
     let location = view.convert(point, to: nil)
     let number = view.window!.windowNumber
@@ -227,6 +248,7 @@ do {
     timeline.mouseExited(with: hoverEvent)
     try expect(timeHover.isHidden, "Time must hide immediately when leaving the timeline")
     print("PASS: hover-only timeline time without affecting playback")
+    view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
     try waitUntil("controls disappear after inactivity", timeout: 2) { view.controlsHidden }
     let motionAt = Date()
     view.mediaPointerMoved()
@@ -292,12 +314,16 @@ do {
     try expect(view.snapshot.phase == .paused && abs(view.snapshot.position - 3000) < 500, "Switching to fallback for external subtitles must retain pause and position")
     let subtitleID = view.snapshot.subtitleID
     let subtitlePosition = view.snapshot.position
+    let subtitleItem = view.engine.nativePlayer.currentItem
+    try waitUntil("external caption text without engine replacement") { (findView("captions", in: view) as! CaptionOverlay).text == "feather subtitle test" }
+    try expect(view.engine.usesNativePlayer && subtitleItem != nil, "External text subtitles must preserve native video playback")
     var style = SubtitleStyle(preferences: preferences)
     style.size = 40
     style.color = 0xFFFF00
     style.outline = 4
     style.margin = 60
     view.engine.configureSubtitles(style: style, delay: 1.25)
+    try expect(view.engine.nativePlayer.currentItem === subtitleItem, "Applying text styles must not replace the playing item or switch engines")
     try waitUntil("subtitle styling preserves pause, position and selection", timeout: 12) {
         view.snapshot.phase == .paused && abs(view.snapshot.position - subtitlePosition) < 500 && view.snapshot.subtitleDelay == 1_250_000 && view.snapshot.subtitleID == subtitleID
     }
@@ -311,7 +337,56 @@ do {
     try waitUntil("subtitle styling preserves active playback", timeout: 12) {
         view.snapshot.phase == .playing && view.snapshot.position >= playingPosition - 500 && view.snapshot.subtitleDelay == 500_000 && view.snapshot.subtitleID == -1
     }
-    print("PASS: external subtitles, styling, timing, selection and playback state preservation")
+    print("PASS: external subtitles and hot text styling without replacing native video")
+
+    for file in ["video.mkv", "video.webm", "video.avi", "video.mp4", "embedded.mp4"] {
+        let originalURL = fixtures.appendingPathComponent(file)
+        view.open([originalURL])
+        try waitUntil("ready for airplay conversion of \(file)") { view.snapshot.phase == .playing && view.snapshot.position > 150 }
+        if file == "embedded.mp4" { try expect(view.engine.usesNativePlayer, "Custom caption preferences must not force a supported mp4 into libvlc") }
+        view.togglePlayback()
+        try waitUntil("pause before airplay conversion") { view.snapshot.phase == .paused }
+        view.engine.seek(to: 3000)
+        try waitUntil("position before airplay conversion") { abs(view.snapshot.position - 3000) < 100 }
+        view.engine.loadSubtitle(fixtures.appendingPathComponent("captions.srt"))
+        try waitUntil("external captions ready before conversion") { !(findView("captions", in: view) as! CaptionOverlay).text.isEmpty }
+        var result: Result<Void, Error>?
+        view.engine.prepareAirPlay { result = $0 }
+        try waitUntil("airplay-compatible stream for \(file)", timeout: 45) { result != nil }
+        try result!.get()
+        try expect(view.engine.airplayReady && view.engine.usesNativePlayer && view.snapshot.url == originalURL, "Airplay conversion must use the shared native player and preserve the source identity")
+        try expect(view.snapshot.phase == .paused && abs(view.snapshot.position - 3000) < 200 && view.snapshot.duration >= 7900, "Conversion must preserve pause, position and full media duration")
+        let convertedItem = view.engine.nativePlayer.currentItem!
+        let group = try? waitForLegibleGroup(convertedItem)
+        try expect(group != nil, "The compatible stream must include a native WebVTT subtitle rendition")
+        try expect(convertedItem.currentMediaSelection.selectedMediaOption(in: group!) != nil, "The loaded external subtitles must be selected for native and remote rendering")
+        let masterURL = (convertedItem.asset as! AVURLAsset).url
+        let (captionData, response) = try fetch(masterURL.deletingLastPathComponent().appendingPathComponent("captions/0.vtt"))
+        try expect(response.statusCode == 200 && String(decoding: captionData, as: UTF8.self).contains("feather subtitle test"), "The receiver must be able to fetch the external subtitle text with an MPEG timestamp map")
+        let (_, rejectedResponse) = try fetch(masterURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("not-a-session/master.m3u8"))
+        try expect(rejectedResponse.statusCode == 404, "The HTTP bridge must reject URLs outside the current unguessable session")
+        style.color = style.color == 0xFFFFFF ? 0xFFFF00 : 0xFFFFFF
+        view.engine.configureSubtitles(style: style, delay: 0.25)
+        try expect(view.engine.nativePlayer.currentItem === convertedItem && view.engine.airplayReady, "Applying settings must keep the AirPlay item and connection intact")
+        view.engine.seek(to: 7000)
+        try waitUntil("seek across converted segment boundary", timeout: 15) { abs(view.snapshot.position - 7000) < 200 }
+        view.closeCurrentMedia()
+        var closedServer = false
+        do { _ = try fetch(masterURL) } catch { closedServer = true }
+        try expect(closedServer, "Closing media must stop its HTTP stream")
+        print("PASS: HLS conversion, external WebVTT, hot settings and seeking for \(file)")
+    }
+    view.open([fixtures.appendingPathComponent("video.mkv")])
+    try waitUntil("ready before cancelling airplay preparation") { view.snapshot.phase == .playing }
+    var cancelledAirPlay: Result<Void, Error>?
+    view.engine.prepareAirPlay { cancelledAirPlay = $0 }
+    view.closeCurrentMedia()
+    try waitUntil("airplay preparation cancellation", timeout: 3) { cancelledAirPlay != nil }
+    if case .success = cancelledAirPlay! { throw TestFailure(description: "Closed media must not complete AirPlay preparation") }
+    let cancellationAt = Date()
+    try waitUntil("cancelled conversion cannot revive media", timeout: 2) { Date().timeIntervalSince(cancellationAt) > 0.5 }
+    try expect(view.snapshot.phase == .idle && view.engine.nativePlayer.currentItem == nil && !view.engine.airplayReady, "Cancelled conversion must leave the player empty")
+    print("PASS: AirPlay server cleanup and pending conversion cancellation")
 
     view.open([first, second])
     try waitUntil("first queued file") { view.snapshot.url == first && view.snapshot.phase == .playing && view.snapshot.duration > 0 }
@@ -387,6 +462,7 @@ do {
     let fullTimelineBackground = findView("timeline.background", in: view)!
     try expect(abs(view.convert(fullAirplay.bounds, from: fullAirplay).maxX - view.convert(fullTimelineBackground.bounds, from: fullTimelineBackground).maxX) < 0.5, "Full screen must preserve airplay's right-edge alignment")
     try expect(view.convert(fullPlay.bounds, from: fullPlay).maxY < view.bounds.midY, "Full screen must keep controls at the bottom")
+    view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
     try waitUntil("full-screen chrome hides with inactivity", timeout: 2) { view.controlsHidden }
     view.mediaPointerMoved()
     try waitUntil("full-screen chrome reappears after movement", timeout: 0.5) { view.controlsVisible }
