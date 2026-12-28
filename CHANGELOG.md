@@ -1,5 +1,14 @@
 # changes
 
+## 0.8.0
+
+- prepare h.264/aac HLS for airplay from mkv, mp4 and other decodable local media.
+- include external and embedded text subtitles as a native WebVTT rendition.
+- apply text styles without recreating libvlc or replacing the current native item.
+- keep supported mp4 files on the native engine regardless of text style preferences.
+- preserve the active airplay route and allow the previous stream to finish its handoff when changing files.
+- bundle a macOS 13 build of FFmpeg, its license, source archive and build script.
+
 ## 0.7.2
 
 - show elapsed playback time on timeline hover, independent of the pointer position.
