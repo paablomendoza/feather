@@ -17,11 +17,17 @@ the script produces the app and a zip in `dist/`. set `VLC_APP` if VLC is instal
 
 ## playback
 
-compatible files play through AVPlayer. libvlc handles local files that AVPlayer cannot open. choosing airplay prepares an HLS stream through the same AVPlayer and native route picker: video is converted to h.264 up to 1080p, audio to stereo aac, and text subtitles to WebVTT. segments are generated on demand with a bounded memory cache; the source file is unchanged. the mac and receiver must be able to reach each other on the local network. conversion stops when the media closes.
+compatible files play through AVPlayer. libvlc handles local files that AVPlayer cannot open. choosing airplay prepares an HLS stream through the same AVPlayer and native route picker. compatible h.264 video up to 1080p is copied; other video is converted to h.264 up to 1080p. audio uses stereo aac, and text subtitles use WebVTT. segments are generated on demand with a 96 mib memory cache; the source file is unchanged. the mac and receiver must be able to reach each other on the local network. conversion stops when the media closes.
 
 `file → close current media` stops playback and returns to the empty player without closing its window.
 
 the app accepts readable local audio and video files. images, documents, folders and playlists are ignored. multiple files play in order. volume runs from 0 at the bottom to 100 at the top and starts at 50%; mute, speed, repeat, window and subtitle preferences are saved locally.
+
+airplay volume depends on the receiver's native control. if the receiver does not expose variable volume, the slider is disabled; mute remains available. adjust the level on the tv or receiver.
+
+drop a media file to play it automatically in an empty player. if a file is already open, choose `play` or `cancel` without interrupting it. dropping an srt, vtt, ass or ssa file attaches subtitles to the current media.
+
+click the timeline to jump to that position. dragging previews the destination and seeks once on release. drag from the marker, or hold shift while dragging, to adjust one second per point; arrow keys adjust one second while the timeline has focus. the time display previews the destination during a drag.
 
 | shortcut | action |
 | --- | --- |
@@ -44,7 +50,7 @@ settings includes playback speed, repeat, always on top, subtitle tracks, extern
 bash scripts/test.sh
 ```
 
-requires ffmpeg to generate silent fixtures. tests cover playback, seeking, volume, visibility timing, settings, queue transitions, subtitles, error recovery and native full screen. run them in a macOS desktop session without interacting with the test window.
+requires ffmpeg to generate test fixtures. tests cover playback, precise seeking, file drops, volume, settings, subtitles, HLS packet continuity, recovery and native full screen. run them in a macOS desktop session without interacting with the test window. see [VALIDATION.md](VALIDATION.md) for the receiver check and remaining platform checks.
 
 regenerate the app icon with `xcrun swift scripts/generate-icon.swift`.
 

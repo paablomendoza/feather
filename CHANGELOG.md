@@ -1,5 +1,13 @@
 # changes
 
+## 0.9.0
+
+- make timeline clicks match the drawn line; preview scrubbing and commit once on release, with one-second fine adjustment.
+- load dropped text subtitles directly and confirm media replacement while another file is open.
+- preserve source timestamps and AAC sample boundaries in airplay segments; copy compatible h.264 video without re-encoding.
+- recover interrupted streams locally and preserve playback state across sleep notifications.
+- keep late native status notifications from resuming a paused file after a seek.
+
 ## 0.8.0
 
 - prepare h.264/aac HLS for airplay from mkv, mp4 and other decodable local media.
