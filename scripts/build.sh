@@ -47,13 +47,16 @@ done
 
 bash scripts/build-media-tools.sh "$app"
 
+# Compile a stable snapshot when the checkout is managed by a file provider.
+mkdir -p "$staging/Sources"
+cp Sources/*.swift Sources/LibVLC.h "$staging/Sources/"
+swift_sources=("$staging"/Sources/*.swift)
+
 xcrun swiftc -swift-version 5 -O -target "$(uname -m)-apple-macosx13.0" \
   -module-cache-path .build/module-cache \
-  -import-objc-header Sources/LibVLC.h -I "$vlc_root/include" \
+  -import-objc-header "$staging/Sources/LibVLC.h" -I "$vlc_root/include" \
   -L "$vlc_root/lib" -lvlc -Xlinker -rpath -Xlinker @executable_path/lib \
-  Sources/Appearance.swift Sources/PlayerSettings.swift Sources/PlaybackSession.swift \
-  Sources/MediaTools.swift Sources/Captions.swift Sources/AirPlayBridge.swift \
-  Sources/VLCPlaybackEngine.swift Sources/PlayerEngine.swift Sources/ControlsVisibility.swift Sources/SettingsController.swift Sources/SettingsOverlay.swift Sources/PlayerView.swift Sources/main.swift \
+  "${swift_sources[@]}" \
   -o "$app/Contents/MacOS/feather"
 
 xattr -cr "$app"
@@ -63,5 +66,6 @@ mkdir -p dist
 ditto -c -k --norsrc --keepParent "$app" "$PWD/dist/feather-$version-macos-$(uname -m).zip"
 if [[ -d "$output" ]]; then rm -rf "$output"; fi
 ditto --noextattr "$app" "$output"
-codesign --verify --deep "$output"
+xattr -cr "$output"
+codesign --verify --deep --strict "$output"
 echo "Built feather $version: $output"
