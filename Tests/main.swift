@@ -54,6 +54,122 @@ func press(_ characters: String, code: UInt16, in window: NSWindow) {
     NSApp.postEvent(event, atStart: false)
 }
 
+final class TimelineActions: NSObject {
+    var count = 0
+    @objc func changed(_ sender: Any?) { count += 1 }
+}
+
+final class VolumeActions: NSObject {
+    var value: Double = 0
+    @objc func changed(_ sender: NSSlider) { value = sender.doubleValue }
+}
+
+func checkRouteVolume(excluding window: NSWindow) throws {
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 160, height: 50), styleMask: [.titled], backing: .buffered, defer: false)
+    panel.isReleasedWhenClosed = false
+    let slider = NSSlider(value: 0.37, minValue: 0, maxValue: 1, target: nil, action: nil)
+    slider.frame = NSRect(x: 10, y: 15, width: 140, height: 20)
+    let actions = VolumeActions()
+    slider.target = actions; slider.action = #selector(VolumeActions.changed(_:))
+    panel.contentView!.addSubview(slider)
+    panel.orderFront(nil)
+    let volume = RouteVolume()
+    var observed: Double?
+    volume.onChange = { observed = $0 }
+    volume.capture(from: [window, panel], excluding: window)
+    try expect(volume.available && observed == 0.37, "The receiver adapter must read the native control's actual volume")
+    try expect(volume.set(0.2) && actions.value == 0.2, "Receiver volume must dispatch a proportional change rather than just mute")
+    panel.orderOut(nil)
+    volume.capture(from: [window], excluding: window)
+    try expect(volume.set(0.4) && actions.value == 0.4, "The receiver control must retain its target after its popover closes")
+    volume.clear()
+    try expect(!volume.available && !volume.set(0.6), "Closing the stream must release the receiver volume control")
+    panel.close()
+}
+
+func checkTimelineGeometry() throws {
+    for width in [420.0, 840.0, 1080.0] {
+        let slider = TimelineSlider(frame: NSRect(x: 0, y: 0, width: width, height: 14))
+        slider.minValue = 0; slider.maxValue = 1; slider.duration = 7_200_000
+        let actions = TimelineActions()
+        slider.target = actions; slider.action = #selector(TimelineActions.changed(_:))
+        slider.doubleValue = 0.5
+        slider.beginScrubbing(at: width / 2 + 1, precise: false)
+        let clicked = Int64(((width / 2 + 1) / width * 7200).rounded()) * 1000
+        try expect(slider.previewPosition == clicked && actions.count == 0, "A click next to the marker must preview the exact full-width timeline position")
+        slider.endScrubbing()
+        try expect(actions.count == 1 && abs(slider.knobCenter.x - width * slider.doubleValue) < 0.001, "A click must commit once and draw the marker at the same coordinate")
+        slider.doubleValue = 0.5
+        slider.beginScrubbing(at: width / 2, precise: false)
+        for step in 1...17 { slider.continueScrubbing(at: width / 2 + CGFloat(step)) }
+        try expect(slider.previewPosition == 3_617_000 && actions.count == 1, "Dragging the marker must advance exactly one second per point without seeking while dragging")
+        slider.endScrubbing()
+        try expect(actions.count == 2, "A long drag must send exactly one decoder seek on release")
+        slider.beginScrubbing(at: 0, precise: true)
+        slider.continueScrubbing(at: -1)
+        try expect(slider.previewPosition == 3_616_000, "Shift dragging must allow precise backward adjustment anywhere on the timeline")
+        slider.endScrubbing()
+        for (x, expected) in [(0.0, Int64(0)), (width * 0.9, Int64(6_480_000)), (width, Int64(7_200_000))] {
+            slider.beginScrubbing(at: x, precise: false)
+            try expect(slider.previewPosition == expected, "Timeline clicks must reach zero, a distant target and the exact end")
+            slider.endScrubbing()
+        }
+    }
+}
+
+func checkTimelinePlayback(in view: PlayerView) throws {
+    let slider = findView("timeline", in: view)! as! TimelineSlider
+    if view.snapshot.phase == .playing { view.togglePlayback() }
+    try waitUntil("paused before precise timeline check") { view.snapshot.phase == .paused }
+    for second in [1, 2, 7, 3] {
+        view.mediaPointerMoved(over: view.convert(NSPoint(x: slider.bounds.midX, y: slider.bounds.midY), from: slider))
+        try waitUntil("reveal timeline before clicking") { view.controlsVisible && !view.controlsHidden }
+        let point = view.convert(NSPoint(x: slider.bounds.width * CGFloat(second) * 1000 / CGFloat(view.snapshot.duration), y: slider.bounds.midY), from: slider)
+        click(point, in: view)
+        try waitUntil("timeline click seeks to second \(second)", timeout: 15) { !view.snapshot.isSeeking && abs(view.snapshot.position - Int64(second * 1000)) < 100 }
+        try expect(view.snapshot.phase == .paused, "Timeline seeking must preserve pause")
+    }
+    let start = slider.convert(slider.knobCenter, to: nil)
+    for (type, delta) in [(NSEvent.EventType.leftMouseDown, 0.0), (.leftMouseDragged, 1.0), (.leftMouseUp, 1.0)] {
+        let event = NSEvent.mouseEvent(with: type, location: NSPoint(x: start.x + delta, y: start.y), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: view.window!.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)!
+        NSApp.postEvent(event, atStart: false)
+    }
+    try waitUntil("one-point drag advances exactly one second", timeout: 15) { !view.snapshot.isSeeking && abs(view.snapshot.position - 4000) < 100 }
+    press("", code: 123, in: view.window!)
+    try waitUntil("focused timeline arrow steps one second") { !view.snapshot.isSeeking && abs(view.snapshot.position - 3000) < 100 }
+}
+
+func checkDrops(in view: PlayerView, fixtures: URL) throws {
+    let video = fixtures.appendingPathComponent("video.mp4")
+    let replacement = fixtures.appendingPathComponent("video.mkv")
+    let subtitle = fixtures.appendingPathComponent("captions.srt")
+    view.closeCurrentMedia()
+    try expect(!view.handleDroppedFiles([subtitle]), "A subtitle alone must not open an empty player")
+    try expect(view.handleDroppedFiles([video]), "A media drop must be accepted by the empty player")
+    try waitUntil("media drop plays automatically") { view.snapshot.url == video && view.snapshot.phase == .playing }
+    let item = view.engine.nativePlayer.currentItem
+    try expect(view.handleDroppedFiles([subtitle]), "Dropping an SRT must load it without prompting")
+    try waitUntil("dropped external SRT selected") { view.snapshot.subtitleID == 1_000_000 && !(findView("captions", in: view) as! CaptionOverlay).text.isEmpty }
+    try expect(view.window?.attachedSheet == nil && view.engine.nativePlayer.currentItem === item, "An SRT drop must leave the current item playing")
+    let request = view.snapshot.requestID
+    try expect(view.handleDroppedFiles([replacement]), "Replacing loaded media must show a confirmation")
+    try waitUntil("media replacement confirmation") { view.window?.attachedSheet != nil }
+    let position = view.snapshot.position, started = Date()
+    try waitUntil("playback continues behind confirmation") { Date().timeIntervalSince(started) > 0.3 && view.snapshot.position > position }
+    view.window!.endSheet(view.window!.attachedSheet!, returnCode: .alertSecondButtonReturn)
+    try waitUntil("cancel media drop") { view.window?.attachedSheet == nil }
+    try expect(view.snapshot.requestID == request && view.session.current == video, "Cancelling must keep the current movie, position and subtitles")
+    try expect(view.handleDroppedFiles([replacement, subtitle]), "A combined media/subtitle drop must be accepted")
+    try waitUntil("second media confirmation") { view.window?.attachedSheet != nil }
+    view.window!.endSheet(view.window!.attachedSheet!, returnCode: .alertFirstButtonReturn)
+    try waitUntil("confirmed media replacement with SRT", timeout: 12) { view.session.current == replacement && view.snapshot.phase == .playing && view.snapshot.subtitleID == 1_000_000 }
+    try expect(view.handleDroppedFiles([video]), "A new confirmation must be possible after replacing media")
+    view.closeCurrentMedia()
+    try waitUntil("closing cancels a pending drop") { view.window?.attachedSheet == nil }
+    try expect(view.session.current == nil, "A stale drop response must not reopen closed media")
+    try expect(!view.handleDroppedFiles([fixtures.appendingPathComponent("image.png")]), "An image drop must remain rejected")
+}
+
 func checkSettings(in view: PlayerView) throws {
     let numberOfWindows = NSApp.windows.count
     view.showSettings()
@@ -89,6 +205,19 @@ func checkSettings(in view: PlayerView) throws {
     try expect(overlay.isHidden, "The X must close Settings")
 }
 
+if CommandLine.arguments.contains("--streams-only") {
+    let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+    var outcome: Result<Void, Error>?
+    Task {
+        do {
+            try await checkStreamContinuity(fixtures: URL(fileURLWithPath: CommandLine.arguments[1]), tools: MediaTools(directory: root.appendingPathComponent("dist/feather.app/Contents/Helpers")))
+            outcome = .success(())
+        } catch { outcome = .failure(error) }
+    }
+    while outcome == nil { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+    do { try outcome!.get(); exit(0) } catch { fputs("FAIL: \(error)\n", stderr); exit(1) }
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 app.finishLaunching()
@@ -106,6 +235,9 @@ window.contentView = view
 window.makeKeyAndOrderFront(nil)
 
 do {
+    try checkTimelineGeometry()
+    try checkRouteVolume(excluding: window)
+    print("PASS: long-film timeline geometry, nearby clicks, one-second precision and one seek per drag")
     var session = PlaybackSession()
     let first = fixtures.appendingPathComponent("silence.wav")
     let second = fixtures.appendingPathComponent("silence.flac")
@@ -186,6 +318,8 @@ do {
     press("m", code: 46, in: window)
     try waitUntil("restore mute after slider shortcut") { preferences.bool(forKey: "muted") }
     print("PASS: keyboard shortcuts remain active after using volume")
+    try checkDrops(in: view, fixtures: fixtures)
+    print("PASS: automatic media drops, direct SRT loading, cancel/play confirmation and stale drop cancellation")
 
     let builtApp = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("dist/feather.app")
     let icon = NSImage(contentsOf: builtApp.appendingPathComponent("Contents/Resources/AppIcon.icns"))
@@ -213,7 +347,7 @@ do {
         view.togglePlayback()
         try waitUntil("pause \(file) for initial clock") { view.snapshot.phase == .paused }
         view.engine.seek(to: 0)
-        try waitUntil("zero clock for \(file)") { view.snapshot.position < 100 }
+        try waitUntil("zero clock for \(file)") { !view.snapshot.isSeeking && view.snapshot.position < 100 }
         let clockTimeline = findView("timeline", in: view)! as! TimelineSlider
         for fraction in [0.2, 0.8] {
             let point = clockTimeline.convert(NSPoint(x: clockTimeline.bounds.width * fraction, y: clockTimeline.bounds.midY), to: nil)
@@ -248,6 +382,8 @@ do {
     timeline.mouseExited(with: hoverEvent)
     try expect(timeHover.isHidden, "Time must hide immediately when leaving the timeline")
     print("PASS: hover-only timeline time without affecting playback")
+    try checkTimelinePlayback(in: view)
+    print("PASS: precise timeline clicks, marker drag and one-second keyboard steps in a window")
     view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
     try waitUntil("controls disappear after inactivity", timeout: 2) { view.controlsHidden }
     let motionAt = Date()
@@ -275,6 +411,7 @@ do {
     try expect(Date().timeIntervalSince(leftControlAt) >= 1.5, "The inactivity fade must take approximately 0.55 seconds")
     window.setContentSize(NSSize(width: 560, height: 320))
     view.layoutSubtreeIfNeeded()
+    try checkTimelinePlayback(in: view)
     view.showSettings()
     try waitUntil("settings hides all media chrome") { view.controlsHidden }
     let play = findView("play", in: view)!
@@ -308,7 +445,7 @@ do {
     view.togglePlayback()
     try waitUntil("pause before subtitle styling") { view.snapshot.phase == .paused }
     view.engine.seek(to: 3000)
-    try waitUntil("subtitle test position") { view.snapshot.position >= 2800 }
+    try waitUntil("subtitle test position") { !view.snapshot.isSeeking && abs(view.snapshot.position - 3000) < 100 }
     view.engine.loadSubtitle(fixtures.appendingPathComponent("captions.srt"))
     try waitUntil("load and select external subtitles") { !view.snapshot.subtitleTracks.filter({ $0.id != -1 }).isEmpty && view.snapshot.subtitleID != -1 }
     try expect(view.snapshot.phase == .paused && abs(view.snapshot.position - 3000) < 500, "Switching to fallback for external subtitles must retain pause and position")
@@ -347,7 +484,7 @@ do {
         view.togglePlayback()
         try waitUntil("pause before airplay conversion") { view.snapshot.phase == .paused }
         view.engine.seek(to: 3000)
-        try waitUntil("position before airplay conversion") { abs(view.snapshot.position - 3000) < 100 }
+        try waitUntil("position before airplay conversion") { !view.snapshot.isSeeking && abs(view.snapshot.position - 3000) < 100 }
         view.engine.loadSubtitle(fixtures.appendingPathComponent("captions.srt"))
         try waitUntil("external captions ready before conversion") { !(findView("captions", in: view) as! CaptionOverlay).text.isEmpty }
         var result: Result<Void, Error>?
@@ -369,7 +506,7 @@ do {
         view.engine.configureSubtitles(style: style, delay: 0.25)
         try expect(view.engine.nativePlayer.currentItem === convertedItem && view.engine.airplayReady, "Applying settings must keep the AirPlay item and connection intact")
         view.engine.seek(to: 7000)
-        try waitUntil("seek across converted segment boundary", timeout: 15) { abs(view.snapshot.position - 7000) < 200 }
+        try waitUntil("seek across converted segment boundary", timeout: 15) { !view.snapshot.isSeeking && abs(view.snapshot.position - 7000) < 200 }
         view.closeCurrentMedia()
         var closedServer = false
         do { _ = try fetch(masterURL) } catch { closedServer = true }
@@ -387,6 +524,46 @@ do {
     try waitUntil("cancelled conversion cannot revive media", timeout: 2) { Date().timeIntervalSince(cancellationAt) > 0.5 }
     try expect(view.snapshot.phase == .idle && view.engine.nativePlayer.currentItem == nil && !view.engine.airplayReady, "Cancelled conversion must leave the player empty")
     print("PASS: AirPlay server cleanup and pending conversion cancellation")
+
+    view.open([fixtures.appendingPathComponent("video.mp4")])
+    try waitUntil("native playback before sleep simulation") { view.snapshot.phase == .playing && view.snapshot.position > 100 }
+    view.engine.prepareForSleep()
+    try waitUntil("pause on sleep notification") { view.snapshot.phase == .paused }
+    view.engine.resumeAfterWake()
+    try waitUntil("resume after wake notification") { view.snapshot.phase == .playing }
+    view.togglePlayback()
+    try waitUntil("user pause before sleep notification") { view.snapshot.phase == .paused }
+    view.engine.prepareForSleep(); view.engine.resumeAfterWake()
+    try expect(view.snapshot.phase == .paused, "Wake must preserve an explicit user pause")
+    view.engine.seek(to: 3000)
+    try waitUntil("ready before simulated receiver failure") { !view.snapshot.isSeeking && abs(view.snapshot.position - 3000) < 100 }
+    var recoveryPreparation: Result<Void, Error>?
+    view.engine.prepareAirPlay { recoveryPreparation = $0 }
+    try waitUntil("prepare recovery stream", timeout: 30) { recoveryPreparation != nil }
+    try recoveryPreparation!.get()
+    let failedItem = view.engine.nativePlayer.currentItem!
+    let originalIssueHandler = view.engine.onPlaybackIssue
+    var recoveredIssue = false
+    view.engine.onPlaybackIssue = { _ in recoveredIssue = true }
+    NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: failedItem)
+    try waitUntil("recover receiver failure locally", timeout: 12) { !view.engine.usesNativePlayer && view.snapshot.phase == .paused && abs(view.snapshot.position - 3000) < 150 }
+    try expect(recoveredIssue && !view.engine.airplayReady, "A failed stream must return to local playback with its pause and position intact")
+    view.engine.onPlaybackIssue = originalIssueHandler
+    view.closeCurrentMedia()
+    view.engine.resumeAfterWake()
+    NotificationCenter.default.post(name: AVPlayerItem.failedToPlayToEndTimeNotification, object: failedItem)
+    try expect(view.snapshot.phase == .idle, "Stale receiver and wake notifications must not reopen closed media")
+    print("PASS: sleep/wake intent, local stream recovery and stale receiver notifications")
+
+    var streamChecks: Result<Void, Error>?
+    Task { @MainActor in
+        do {
+            try await checkStreamContinuity(fixtures: fixtures, tools: MediaTools(directory: builtApp.appendingPathComponent("Contents/Helpers")))
+            streamChecks = .success(())
+        } catch { streamChecks = .failure(error) }
+    }
+    try waitUntil("audio/video packet continuity across HLS boundaries", timeout: 180) { streamChecks != nil }
+    try streamChecks!.get()
 
     view.open([first, second])
     try waitUntil("first queued file") { view.snapshot.url == first && view.snapshot.phase == .playing && view.snapshot.duration > 0 }
@@ -451,10 +628,13 @@ do {
     view.showSettings()
     let normalSettingsWidth = findView("settings.panel", in: view)!.frame.width
     view.closeSettings()
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
     window.makeFirstResponder(volume)
     press("f", code: 3, in: window)
-    try waitUntil("enter actual full screen with volume focused", timeout: 12) { enteredFullScreen }
+    try waitUntil("enter actual full screen with volume focused", timeout: 15) { enteredFullScreen }
     view.layoutSubtreeIfNeeded()
+    try checkTimelinePlayback(in: view)
     try checkSettings(in: view)
     try expect(findView("settings.panel", in: view)!.frame.width > normalSettingsWidth, "Settings must expand horizontally in full screen")
     let fullPlay = findView("play", in: view)!
@@ -462,10 +642,16 @@ do {
     let fullTimelineBackground = findView("timeline.background", in: view)!
     try expect(abs(view.convert(fullAirplay.bounds, from: fullAirplay).maxX - view.convert(fullTimelineBackground.bounds, from: fullTimelineBackground).maxX) < 0.5, "Full screen must preserve airplay's right-edge alignment")
     try expect(view.convert(fullPlay.bounds, from: fullPlay).maxY < view.bounds.midY, "Full screen must keep controls at the bottom")
+    // The desktop pointer can physically overlap a full-screen control. Ignore
+    // external mouse events during this deterministic inactivity timer check.
+    window.ignoresMouseEvents = true
+    let trackingSettled = Date()
+    try waitUntil("settle full-screen tracking events", timeout: 1) { Date().timeIntervalSince(trackingSettled) > 0.2 }
     view.mediaPointerMoved(over: NSPoint(x: view.bounds.midX, y: view.bounds.midY))
     try waitUntil("full-screen chrome hides with inactivity", timeout: 2) { view.controlsHidden }
     view.mediaPointerMoved()
     try waitUntil("full-screen chrome reappears after movement", timeout: 0.5) { view.controlsVisible }
+    window.ignoresMouseEvents = false
     window.toggleFullScreen(nil)
     try waitUntil("leave full screen", timeout: 12) { exitedFullScreen }
     NotificationCenter.default.removeObserver(enteredObserver)
