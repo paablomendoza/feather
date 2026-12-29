@@ -13,6 +13,8 @@ struct PlaybackSnapshot {
     var subtitleID: Int32 = -1
     var subtitleDelay: Int64 = 0
     var requestID: UUID?
+    var isBuffering = false
+    var isSeeking = false
 }
 
 final class PlayerEngine {
@@ -43,6 +45,7 @@ final class PlayerEngine {
     private var captionStore = CaptionStore()
     private var mediaInfo: MediaInfo?
     private var inspectionTask: Task<Void, Never>?
+    private var indexTask: Task<[Double]?, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var airplayTask: Task<Void, Never>?
     private var externalSubtitle: URL?
@@ -54,9 +57,22 @@ final class PlayerEngine {
     private var nativeRestoring = false
     private var airplayCompletion: ((Result<Void, Error>) -> Void)?
     private var continueAirPlay = false
+    private var transportObserver: NSKeyValueObservation?
+    private var externalObserver: NSKeyValueObservation?
+    private var failureObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var nativeHasStarted = false
+    private var wasExternal = false
+    private var lastAirPlayPosition: Int64 = 0
+    private var sleepState: (request: UUID, resume: Bool)?
+    private var sleepNetworkError: Error?
+    private var pendingSeek: (id: UUID, position: Int64)?
+    var onPlaybackIssue: ((String) -> Void)?
     var isPreparingAirPlay: Bool { airplayCompletion != nil }
     var airplayReady: Bool { bridgeReady && usesNativePlayer }
     var airplayDiagnostics: String { bridge?.diagnostics ?? "no stream" }
+    var airplayCopiesVideo: Bool { bridge?.copiesVideo == true }
+    func airplayCacheMetrics() async -> String { await bridge?.cacheMetrics() ?? "no stream" }
 
     init(videoView: NSView, pluginDirectory: String, subtitleStyle: SubtitleStyle) {
         self.pluginDirectory = pluginDirectory
@@ -78,12 +94,36 @@ final class PlayerEngine {
         nativePlayer.allowsExternalPlayback = true
         nativePlayer.volume = 0.5
         timeObserver = nativePlayer.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.1, preferredTimescale: 600), queue: .main) { [weak self] _ in self?.publishNative() }
+        externalObserver = nativePlayer.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] player, _ in
+            guard let self else { return }
+            let active = player.isExternalPlaybackActive, item = player.currentItem
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let disconnected = wasExternal && !active
+                wasExternal = active
+                if active { PlaybackLog.record("airplay.connected") }
+                if disconnected {
+                    let request = generation
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                        guard let self, generation == request, nativePlayer.currentItem === item, !nativePlayer.isExternalPlaybackActive, bridgeReady, !ended, sleepState == nil else { return }
+                        snapshot.position = lastAirPlayPosition
+                        recoverAirPlay(MediaError.networkChanged, announce: false)
+                    }
+                }
+            }
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceObservers = [
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in self?.prepareForSleep() },
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.resumeAfterWake() },
+        ]
     }
 
     func load(_ url: URL) {
         guard MediaFiles.accepts(url) else { return }
         continueAirPlay = nativePlayer.isExternalPlaybackActive
-        inspectionTask?.cancel(); subtitleTask?.cancel(); airplayTask?.cancel()
+        inspectionTask?.cancel(); indexTask?.cancel(); indexTask = nil; subtitleTask?.cancel(); airplayTask?.cancel()
+        sleepState = nil; sleepNetworkError = nil; lastAirPlayPosition = 0
         if continueAirPlay && bridgeReady {
             previousBridge?.stop()
             previousBridge = bridge
@@ -111,6 +151,9 @@ final class PlayerEngine {
                 let info = try await tools.inspect(url)
                 guard !Task.isCancelled, generation == request else { return }
                 installInfo(info)
+                if info.canCopyVideo {
+                    indexTask = Task { [tools] in try? await tools.segmentBoundaries(url, info: info) }
+                }
                 if continueAirPlay { prepareAirPlay { _ in } }
             } catch { /* Native and fallback playback can continue without conversion metadata. */ }
         }
@@ -152,10 +195,11 @@ final class PlayerEngine {
             DispatchQueue.main.async { [weak self] in
                 guard let self, usesNativePlayer, nativePlayer.currentItem === item else { return }
                 if item.status == .failed {
-                    if prepared { bridge?.stop(); bridge = nil; bridgeReady = false; finishAirPlay(.failure(item.error ?? MediaError.invalid)) }
-                    startFallback(restoring: true)
+                    if prepared { recoverAirPlay(item.error ?? MediaError.invalid, announce: true) }
+                    else { startFallback(restoring: true) }
                 }
-                else if item.status == .readyToPlay {
+                else if item.status == .readyToPlay && !nativeHasStarted {
+                    nativeHasStarted = true
                     if nativeRestoring {
                         nativePlayer.seek(to: CMTime(value: position, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                             DispatchQueue.main.async {
@@ -163,6 +207,8 @@ final class PlayerEngine {
                                 self.nativeRestoring = false
                                 self.fallback?.stop()
                                 self.updateNativeSelection()
+                                self.nativeHasStarted = true
+                                self.observeTransport(item)
                                 if self.wantsToPlay { self.nativePlayer.playImmediately(atRate: self.rate) }
                                 self.publishNative()
                                 if prepared { self.bridgeReady = true; self.finishAirPlay(.success(())) }
@@ -170,6 +216,8 @@ final class PlayerEngine {
                         }
                     } else {
                         updateNativeSelection()
+                        nativeHasStarted = true
+                        observeTransport(item)
                         if wantsToPlay { nativePlayer.playImmediately(atRate: rate) }
                         publishNative()
                     }
@@ -183,22 +231,52 @@ final class PlayerEngine {
             ended = true
             publishNative()
         }
+        failureObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main) { [weak self] note in
+            guard let self, usesNativePlayer, nativePlayer.currentItem === item else { return }
+            let error = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error ?? MediaError.invalid
+            if bridge != nil { recoverAirPlay(error, announce: true) }
+            else { PlaybackLog.record("native.playback.failed", error.localizedDescription); startFallback(restoring: true) }
+        }
     }
 
     private func stopNative(clear: Bool = true) {
+        pendingSeek = nil
+        snapshot.isSeeking = false
+        transportObserver = nil
         statusObserver = nil
         if let endObserver { NotificationCenter.default.removeObserver(endObserver); self.endObserver = nil }
+        if let failureObserver { NotificationCenter.default.removeObserver(failureObserver); self.failureObserver = nil }
+        nativeHasStarted = false
         nativePlayer.pause()
         if clear { nativePlayer.replaceCurrentItem(with: nil) }
         selectionGroup = nil
         nativeRestoring = false
     }
 
+    private func observeTransport(_ item: AVPlayerItem) {
+        transportObserver = nativePlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            let status = player.timeControlStatus
+            DispatchQueue.main.async { [weak self] in
+                guard let self, nativeHasStarted, usesNativePlayer, !nativeRestoring, nativePlayer.currentItem === item,
+                      status == nativePlayer.timeControlStatus, sleepState == nil, pendingSeek == nil else { return }
+                if nativePlayer.isExternalPlaybackActive {
+                    if status == .playing { wantsToPlay = true }
+                    else if status == .paused && !ended { wantsToPlay = false }
+                }
+                publishNative()
+            }
+        }
+    }
+
     private func startFallback(restoring: Bool = false, subtitle: URL? = nil) {
         guard let url = snapshot.url else { return }
         let position = restoring ? snapshot.position : 0
         let paused = !wantsToPlay
-        let subtitleIndex: Int? = nil
+        let subtitleIndex: Int?
+        if mediaInfo != nil || externalSubtitle != nil {
+            if let index = mediaInfo?.subtitles.firstIndex(where: { $0.id == selectedSubtitle && !$0.text }) { subtitleIndex = index }
+            else { subtitleIndex = -1 }
+        } else { subtitleIndex = nil }
         usesNativePlayer = false
         usingFallback = true
         stopNative(clear: !continueAirPlay)
@@ -220,6 +298,7 @@ final class PlayerEngine {
     }
 
     func toggle() {
+        sleepState = nil
         guard snapshot.url != nil else { return }
         if !usesNativePlayer && !usingFallback { wantsToPlay.toggle(); return }
         guard usesNativePlayer else { wantsToPlay.toggle(); fallback?.toggle(); return }
@@ -243,10 +322,20 @@ final class PlayerEngine {
 
     func seek(to position: Int64) {
         guard usesNativePlayer else { if usingFallback { fallback?.seek(to: position) }; return }
+        guard snapshot.seekable, let item = nativePlayer.currentItem else { return }
         let value = max(0, min(position, snapshot.duration))
+        let id = UUID()
+        pendingSeek = (id, value)
+        item.cancelPendingSeeks()
         ended = value >= snapshot.duration && snapshot.duration > 0
+        publishNative()
         nativePlayer.seek(to: CMTime(value: value, timescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            DispatchQueue.main.async { self?.publishNative() }
+            DispatchQueue.main.async {
+                guard let self, self.nativePlayer.currentItem === item, self.pendingSeek?.id == id else { return }
+                self.pendingSeek = nil
+                if !self.wantsToPlay { self.nativePlayer.pause() }
+                self.publishNative()
+            }
         }
     }
 
@@ -260,17 +349,20 @@ final class PlayerEngine {
 
     func setRate(_ rate: Float) {
         self.rate = rate
-        if usesNativePlayer && wantsToPlay && nativePlayer.currentItem?.status == .readyToPlay { nativePlayer.rate = rate }
+        nativePlayer.defaultRate = rate
+        if usesNativePlayer && wantsToPlay && nativePlayer.timeControlStatus != .paused && nativePlayer.currentItem?.status == .readyToPlay { nativePlayer.rate = rate }
         fallback?.setRate(rate)
     }
 
     func configureSubtitles(style: SubtitleStyle, delay: Double) {
+        let timingChanged = delay != subtitleDelay
         subtitleStyle = style
         subtitleDelay = min(30, max(-30, delay.isFinite ? delay : 0))
         captionOverlay.style = style
         captionStore.update(delay: subtitleDelay)
         if let item = nativePlayer.currentItem { applyNativeCaptionStyle(item) }
         fallback?.configureSubtitles(style: style, delay: subtitleDelay)
+        if timingChanged { refreshNativeCaptions() }
         publishSnapshot()
     }
 
@@ -297,8 +389,13 @@ final class PlayerEngine {
                             let cues = try await tools.subtitles(source, stream: stream)
                             guard !Task.isCancelled, generation == request, selectedSubtitle == id else { return }
                             captionStore.update(cues: cues, enabled: true)
+                            refreshNativeCaptions()
                             publishSnapshot()
-                        } catch { /* Keep video running if a subtitle file cannot be read. */ }
+                        } catch {
+                            guard !Task.isCancelled, generation == request else { return }
+                            PlaybackLog.record("captions.failed", "extension=\(source.pathExtension) \(error.localizedDescription)")
+                            onPlaybackIssue?("unable to read the subtitle file. video playback continues.")
+                        }
                     }
                 }
             }
@@ -325,9 +422,12 @@ final class PlayerEngine {
         let duration = item.duration.seconds
         let position = nativePlayer.currentTime().seconds
         snapshot.duration = duration.isFinite ? max(0, Int64(duration * 1000)) : 0
-        snapshot.position = position.isFinite ? max(0, Int64(position * 1000)) : 0
+        snapshot.position = pendingSeek?.position ?? (position.isFinite ? max(0, Int64(position * 1000)) : 0)
+        snapshot.isSeeking = pendingSeek != nil
         snapshot.seekable = item.status == .readyToPlay && snapshot.duration > 0
-        snapshot.phase = item.status != .readyToPlay ? .loading : ended ? .ended : wantsToPlay ? .playing : .paused
+        snapshot.phase = item.status != .readyToPlay ? .loading : ended && pendingSeek == nil ? .ended : wantsToPlay ? .playing : .paused
+        snapshot.isBuffering = wantsToPlay && !ended && nativePlayer.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        if nativePlayer.isExternalPlaybackActive { lastAirPlayPosition = snapshot.position }
         snapshot.subtitleTracks = [SubtitleTrack(id: -1, title: "off")]
         snapshot.subtitleID = -1
         if let group = selectionGroup {
@@ -386,6 +486,16 @@ final class PlayerEngine {
         }
     }
 
+    private func refreshNativeCaptions() {
+        guard bridgeReady, selectedSubtitle != -1, let group = selectionGroup, let item = nativePlayer.currentItem else { return }
+        item.select(nil, in: group)
+        let request = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            guard let self, generation == request, nativePlayer.currentItem === item else { return }
+            updateNativeSelection()
+        }
+    }
+
     func prepareAirPlay(completion: @escaping (Result<Void, Error>) -> Void) {
         if airplayReady { completion(.success(())); return }
         guard let source = snapshot.url, airplayCompletion == nil else { return }
@@ -397,7 +507,16 @@ final class PlayerEngine {
                 let info: MediaInfo
                 if let existing = mediaInfo { info = existing } else { info = try await tools.inspect(source) }
                 guard !Task.isCancelled, generation == request else { return }
-                let stream = try AirPlayBridge(source: source, info: info, tools: tools, captions: captionStore)
+                let boundaries: [Double]?
+                if let indexTask { boundaries = await indexTask.value }
+                else { boundaries = try? await tools.segmentBoundaries(source, info: info) }
+                guard !Task.isCancelled, generation == request else { return }
+                let stream = try AirPlayBridge(source: source, info: info, tools: tools, captions: captionStore, boundaries: boundaries)
+                stream.onFailure = { [weak self, weak stream] error in
+                    guard let self, bridge === stream else { return }
+                    if sleepState != nil { sleepNetworkError = error; return }
+                    recoverAirPlay(error, announce: true)
+                }
                 bridge = stream
                 let url = try await stream.start(at: Double(snapshot.position) / 1000)
                 let asset = AVURLAsset(url: url)
@@ -418,8 +537,49 @@ final class PlayerEngine {
         callback?(result)
     }
 
+    private func recoverAirPlay(_ error: Error, announce: Bool) {
+        guard snapshot.url != nil, bridge != nil else { return }
+        let preparing = isPreparingAirPlay
+        PlaybackLog.record("airplay.recover.local", String(reflecting: error))
+        bridge?.stop(); bridge = nil; bridgeReady = false
+        previousBridge?.stop(); previousBridge = nil
+        continueAirPlay = false
+        finishAirPlay(.failure(error))
+        startFallback(restoring: true)
+        if announce && !preparing { onPlaybackIssue?("airplay was interrupted. playback continues on this mac. reconnect airplay when the receiver is available.") }
+    }
+
+    func prepareForSleep() {
+        guard snapshot.url != nil, sleepState == nil else { return }
+        let resume = wantsToPlay && !ended
+        sleepState = (generation, resume)
+        if resume {
+            wantsToPlay = false
+            if usesNativePlayer { nativePlayer.pause(); publishNative() }
+            else if usingFallback { fallback?.toggle() }
+        }
+        PlaybackLog.record("playback.sleep", "resume=\(resume)")
+    }
+
+    func resumeAfterWake() {
+        guard let state = sleepState else { return }
+        sleepState = nil
+        guard state.request == generation, state.resume, snapshot.url != nil else { return }
+        wantsToPlay = true
+        if let error = sleepNetworkError {
+            sleepNetworkError = nil
+            recoverAirPlay(error, announce: false)
+            return
+        }
+        if usesNativePlayer { nativePlayer.playImmediately(atRate: rate); publishNative() }
+        else if usingFallback { fallback?.toggle() }
+        PlaybackLog.record("playback.wake")
+    }
+
     func close() {
         inspectionTask?.cancel(); inspectionTask = nil
+        indexTask?.cancel(); indexTask = nil
+        sleepState = nil; sleepNetworkError = nil
         subtitleTask?.cancel(); subtitleTask = nil
         airplayTask?.cancel(); airplayTask = nil
         bridge?.stop(); bridge = nil; bridgeReady = false
@@ -446,6 +606,9 @@ final class PlayerEngine {
 
     func shutDown(completion: @escaping () -> Void) {
         close()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
+        transportObserver = nil; externalObserver = nil
         if let timeObserver { nativePlayer.removeTimeObserver(timeObserver); self.timeObserver = nil }
         if let fallback { fallback.shutDown(completion: completion) } else { DispatchQueue.main.async(execute: completion) }
     }

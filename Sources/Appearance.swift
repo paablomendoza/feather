@@ -79,8 +79,78 @@ final class FeatherButton: NSButton {
 
 final class TimelineSlider: NSSlider {
     var onHover: ((CGFloat?) -> Void)?
+    var duration: Int64 = 0
+    private(set) var isScrubbing = false
     private(set) var hoverFraction: CGFloat?
     private var hoverArea: NSTrackingArea?
+    private var originX: CGFloat = 0
+    private var originValue: Double = 0
+    private var preciseDrag = false
+    private var dragged = false
+    var previewPosition: Int64? { isScrubbing ? Int64((doubleValue * Double(duration)).rounded()) : nil }
+    var knobCenter: NSPoint { NSPoint(x: bounds.minX + bounds.width * CGFloat(doubleValue), y: bounds.midY) }
+
+    override var doubleValue: Double {
+        get { super.doubleValue }
+        set { super.doubleValue = min(1, max(0, newValue.isFinite ? newValue : 0)); needsDisplay = true }
+    }
+    override func draw(_ dirtyRect: NSRect) {
+        let bar = NSRect(x: bounds.minX, y: bounds.midY - 0.5, width: bounds.width, height: 1)
+        NSColor(white: 0.55, alpha: 0.65).setFill()
+        NSBezierPath(rect: bar).fill()
+        FeatherAppearance.gray.withAlphaComponent(isEnabled ? 1 : 0.25).setFill()
+        NSBezierPath(rect: NSRect(x: bar.minX, y: bar.minY, width: bar.width * CGFloat(doubleValue), height: 1)).fill()
+        NSBezierPath(ovalIn: NSRect(x: knobCenter.x - 2.5, y: knobCenter.y - 2.5, width: 5, height: 5)).fill()
+    }
+    private func fraction(at x: CGFloat) -> Double { min(1, max(0, Double((x - bounds.minX) / max(1, bounds.width)))) }
+    private func quantized(_ fraction: Double) -> Double {
+        guard duration > 0 else { return 0 }
+        let milliseconds = (fraction * Double(duration) / 1000).rounded() * 1000
+        return min(1, max(0, milliseconds / Double(duration)))
+    }
+    private func preview(at x: CGFloat) {
+        hoverFraction = CGFloat(fraction(at: x))
+        onHover?(hoverFraction)
+    }
+    func beginScrubbing(at x: CGFloat, precise: Bool) {
+        isScrubbing = true
+        originX = x; originValue = doubleValue; dragged = false
+        preciseDrag = precise || abs(x - knobCenter.x) <= 8
+        if !precise { doubleValue = quantized(fraction(at: x)) }
+        preview(at: x)
+    }
+    func continueScrubbing(at x: CGFloat) {
+        if abs(x - originX) >= 0.5 { dragged = true }
+        if dragged {
+            doubleValue = preciseDrag
+                ? quantized(originValue + Double(x - originX) * 1000 / Double(max(1, duration)))
+                : quantized(fraction(at: x))
+        }
+        preview(at: x)
+    }
+    func endScrubbing() {
+        guard isScrubbing else { return }
+        isScrubbing = false
+        sendAction(action, to: target)
+        onHover?(hoverFraction)
+    }
+    func step(seconds: Int) {
+        guard isEnabled, duration > 0 else { return }
+        doubleValue = quantized(doubleValue + Double(seconds * 1000) / Double(duration))
+        sendAction(action, to: target)
+    }
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, duration > 0, let window else { return }
+        window.makeFirstResponder(self)
+        beginScrubbing(at: convert(event.locationInWindow, from: nil).x, precise: event.modifierFlags.contains(.shift))
+        while let next = window.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+            continueScrubbing(at: convert(next.locationInWindow, from: nil).x)
+            if next.type == .leftMouseUp { break }
+        }
+        endScrubbing()
+    }
+    override func accessibilityPerformIncrement() -> Bool { guard isEnabled else { return false }; step(seconds: 1); return true }
+    override func accessibilityPerformDecrement() -> Bool { guard isEnabled else { return false }; step(seconds: -1); return true }
 
     override func updateTrackingAreas() {
         if let hoverArea { removeTrackingArea(hoverArea) }
@@ -91,33 +161,12 @@ final class TimelineSlider: NSSlider {
     }
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
-        hoverFraction = min(1, max(0, convert(event.locationInWindow, from: nil).x / max(1, bounds.width)))
+        hoverFraction = CGFloat(fraction(at: convert(event.locationInWindow, from: nil).x))
         onHover?(hoverFraction)
     }
     override func mouseExited(with event: NSEvent) {
         hoverFraction = nil
         onHover?(nil)
-    }
-}
-
-final class PlaybackSliderCell: NSSliderCell {
-    override func drawBar(inside rect: NSRect, flipped: Bool) {
-        let rect = controlView?.bounds ?? rect
-        let vertical = rect.height > rect.width
-        let bar = vertical
-            ? NSRect(x: rect.midX - 0.5, y: rect.minY, width: 1, height: rect.height)
-            : NSRect(x: rect.minX, y: rect.midY - 0.5, width: rect.width, height: 1)
-        NSColor(white: 0.55, alpha: 0.65).setFill()
-        NSBezierPath(rect: bar).fill()
-        let fraction = min(1, max(0, (doubleValue - minValue) / max(1, maxValue - minValue)))
-        FeatherAppearance.gray.withAlphaComponent(isEnabled ? 1 : 0.25).setFill()
-        NSBezierPath(rect: NSRect(x: bar.minX, y: bar.minY,
-                                 width: vertical ? 1 : bar.width * fraction,
-                                 height: vertical ? bar.height * fraction : 1)).fill()
-    }
-    override func drawKnob(_ knobRect: NSRect) {
-        FeatherAppearance.gray.withAlphaComponent(isEnabled ? 1 : 0.25).setFill()
-        NSBezierPath(ovalIn: NSRect(x: knobRect.midX - 2.5, y: knobRect.midY - 2.5, width: 5, height: 5)).fill()
     }
 }
 
@@ -134,7 +183,7 @@ final class VolumeSlider: NSSlider {
     override func draw(_ dirtyRect: NSRect) {
         NSColor(white: 0.55, alpha: 0.65).setFill()
         NSBezierPath(roundedRect: barRect, xRadius: 1, yRadius: 1).fill()
-        FeatherAppearance.gray.setFill()
+        FeatherAppearance.gray.withAlphaComponent(isEnabled ? 1 : 0.25).setFill()
         NSBezierPath(rect: NSRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: knobCenter.y - barRect.minY)).fill()
         NSBezierPath(ovalIn: NSRect(x: knobCenter.x - 3, y: knobCenter.y - 3, width: 6, height: 6)).fill()
     }

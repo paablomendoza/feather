@@ -7,6 +7,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     private(set) var snapshot = PlaybackSnapshot()
     var controlsVisible: Bool { visibility.visible }
     var controlsHidden: Bool { [header, playbackControls, volumeDock].allSatisfy { $0.isHidden } }
+    var receiverVolumeAvailable: Bool { routeVolume.available }
     private(set) var engine: PlayerEngine!
     var onOpen: (() -> Void)?
 
@@ -26,6 +27,9 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     private let volumeSlider = VolumeSlider()
     private let routePicker = AVRoutePickerView()
     private let airplayButton = FeatherButton()
+    private let routeVolume = RouteVolume()
+    private var routeVolumeTimer: Timer?
+    private var dropConfirmation: NSAlert?
     private lazy var visibility = ControlsVisibility(views: [header, playbackControls, volumeDock])
     private let playButton = FeatherButton()
     private let backButton = FeatherButton()
@@ -54,11 +58,25 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         configureHeader()
         configurePlaybackControls()
         configureVolume()
+        routeVolume.onChange = { [weak self] value in
+            guard let self, engine?.nativePlayer.isExternalPlaybackActive == true, !interacting else { return }
+            volumeSlider.doubleValue = value * 100
+            updateMuteIcon()
+        }
         configureSettings()
         registerForDraggedTypes([.fileURL])
 
         engine = PlayerEngine(videoView: videoView, pluginDirectory: pluginDirectory, subtitleStyle: SubtitleStyle(preferences: preferences))
         engine.onUpdate = { [weak self] in self?.update($0) }
+        engine.onPlaybackIssue = { [weak self] message in
+            guard let self, let window, window.attachedSheet == nil else { return }
+            let alert = NSAlert()
+            alert.messageText = "playback"
+            alert.informativeText = message
+            alert.addButton(withTitle: "close")
+            if let content = alert.window.contentView { FeatherAppearance.apply(to: content) }
+            alert.beginSheetModal(for: window)
+        }
         volumeSlider.doubleValue = 50
         updateRoutePicker()
         engine.setVolume(volumeSlider.integerValue, muted: preferences.bool(forKey: "muted"))
@@ -78,6 +96,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
     deinit {
+        routeVolumeTimer?.invalidate()
         if let monitor { NSEvent.removeMonitor(monitor) }
     }
 
@@ -128,6 +147,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         var candidate = PlaybackSession()
         candidate.replace(with: urls)
         guard candidate.current != nil else { return }
+        cancelDropConfirmation()
         session = candidate
         loadCurrent()
         window?.makeKeyAndOrderFront(nil)
@@ -136,6 +156,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
 
     private func loadCurrent() {
         guard let url = session.current else { return }
+        if !engine.nativePlayer.isExternalPlaybackActive { routeVolume.clear() }
         handledEnd = false
         snapshot = PlaybackSnapshot(url: url, phase: .loading)
         heading.stringValue = url.lastPathComponent.lowercased()
@@ -168,7 +189,8 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         playButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 17, weight: .regular)
         playButton.toolTip = playing ? "pause (space)" : "play (space)"
         playButton.setAccessibilityLabel(playing ? "pause" : "play")
-        if !interacting { seek.doubleValue = snapshot.duration > 0 ? Double(snapshot.position) / Double(snapshot.duration) : 0 }
+        seek.duration = snapshot.duration
+        if !seek.isScrubbing { seek.doubleValue = snapshot.duration > 0 ? Double(snapshot.position) / Double(snapshot.duration) : 0 }
         seek.isEnabled = snapshot.seekable && snapshot.duration > 0
         backButton.isEnabled = seek.isEnabled
         forwardButton.isEnabled = seek.isEnabled
@@ -182,6 +204,11 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     }
 
     private func updateRoutePicker() {
+        let external = engine.nativePlayer.isExternalPlaybackActive
+        if external { routeVolume.synchronize() }
+        let adjustable = !external || routeVolume.available
+        if volumeSlider.isEnabled != adjustable { volumeSlider.isEnabled = adjustable; volumeSlider.needsDisplay = true }
+        volumeSlider.toolTip = adjustable ? "volume" : "adjust volume on your tv or receiver"
         let player = engine.nativePlayer.currentItem != nil ? engine.nativePlayer : nil
         if routePicker.player !== player { routePicker.player = player }
         routePicker.alphaValue = engine.usesNativePlayer ? 1 : 0.35
@@ -250,12 +277,12 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
 
     private func configurePlaybackControls() {
         prepareOverlay(playbackControls)
-        seek.cell = PlaybackSliderCell()
         seek.minValue = 0
         seek.maxValue = 1
         seek.target = self
         seek.action = #selector(seekChanged)
-        seek.isContinuous = true
+        seek.isContinuous = false
+        seek.toolTip = "drag the marker or hold shift for precise seeking; arrow keys adjust 1 second"
         seek.focusRingType = .none
         seek.setAccessibilityLabel("playback position")
         seek.identifier = .init("timeline")
@@ -302,7 +329,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
             timelineHover.isHidden = true
             return
         }
-        timelineTime.stringValue = "\(playbackTime(snapshot.position)) / \(playbackTime(snapshot.duration))"
+        timelineTime.stringValue = "\(playbackTime(seek.previewPosition ?? snapshot.position)) / \(playbackTime(snapshot.duration))"
         let width = ceil(timelineTime.intrinsicContentSize.width) + 16
         let x = min(playbackControls.bounds.width - width, max(0, seek.frame.minX + fraction * seek.frame.width - width / 2))
         timelineHover.frame = NSRect(x: x, y: timelineBackdrop.frame.maxY + 8, width: width, height: 28)
@@ -392,6 +419,9 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
     }
 
     @objc func closeCurrentMedia() {
+        cancelDropConfirmation()
+        routeVolume.clear()
+        routeVolumeTimer?.invalidate(); routeVolumeTimer = nil
         session.replace(with: [])
         handledEnd = false
         settingsOverlay.isHidden = true
@@ -427,12 +457,7 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
             switch result {
             case .success:
                 guard settingsOverlay.isHidden else { return }
-                routePicker.layoutSubtreeIfNeeded()
-                func button(in view: NSView) -> NSButton? {
-                    if let button = view as? NSButton { return button }
-                    return view.subviews.lazy.compactMap { button(in: $0) }.first
-                }
-                button(in: routePicker)?.performClick(nil)
+                openNativeRoutePicker()
             case .failure(let error):
                 guard !(error is CancellationError), let window else { return }
                 let alert = NSAlert()
@@ -472,15 +497,22 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         if let window { mediaPointerMoved(over: convert(window.mouseLocationOutsideOfEventStream, from: nil)) }
         window?.makeFirstResponder(nil)
     }
-    @objc private func seekChanged() { engine.seek(to: Int64(seek.doubleValue * Double(snapshot.duration))) }
+    @objc private func seekChanged() { engine.seek(to: Int64((seek.doubleValue * Double(snapshot.duration)).rounded())) }
     @objc private func volumeChanged() {
+        guard volumeSlider.isEnabled else { return }
+        if engine.nativePlayer.isExternalPlaybackActive {
+            guard routeVolume.set(volumeSlider.doubleValue / 100) else { return }
+        }
         preferences.set(volumeSlider.integerValue == 0, forKey: "muted")
         engine.setVolume(volumeSlider.integerValue, muted: volumeSlider.integerValue == 0)
         updateMuteIcon()
     }
     @objc func toggleMute() {
         let muted = !preferences.bool(forKey: "muted") && volumeSlider.integerValue > 0
-        if volumeSlider.integerValue == 0 { volumeSlider.doubleValue = 50 }
+        if volumeSlider.integerValue == 0 {
+            volumeSlider.doubleValue = 50
+            if engine.nativePlayer.isExternalPlaybackActive { routeVolume.set(0.5) }
+        }
         preferences.set(muted, forKey: "muted")
         engine.setVolume(volumeSlider.integerValue, muted: muted)
         updateMuteIcon()
@@ -527,10 +559,16 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
                 default: break
                 }
                 switch event.keyCode {
-                case 123: backFiveSeconds(); return nil
-                case 124: forwardFiveSeconds(); return nil
-                case 125: volumeSlider.doubleValue = max(0, volumeSlider.doubleValue - 5); volumeChanged(); return nil
-                case 126: volumeSlider.doubleValue = min(100, volumeSlider.doubleValue + 5); volumeChanged(); return nil
+                case 123, 124:
+                    if window?.firstResponder === seek || event.modifierFlags.contains(.shift) { seek.step(seconds: event.keyCode == 123 ? -1 : 1) }
+                    else if event.keyCode == 123 { backFiveSeconds() } else { forwardFiveSeconds() }
+                    return nil
+                case 125, 126:
+                    if volumeSlider.isEnabled {
+                        volumeSlider.doubleValue = min(100, max(0, volumeSlider.doubleValue + (event.keyCode == 125 ? -5 : 5)))
+                        volumeChanged()
+                    }
+                    return nil
                 case 53: if window?.styleMask.contains(.fullScreen) == true { toggleFullscreen(); return nil }
                 default: break
                 }
@@ -545,22 +583,81 @@ final class PlayerView: NSView, AVRoutePickerViewDelegate, NSUserInterfaceValida
         visibility.setHovered(point.map { position in pointerControls.contains { convert($0.bounds, from: $0).contains(position) } } ?? false)
         visibility.activity()
     }
-    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) { visibility.hold(true) }
-    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) { visibility.hold(false) }
+    private func openNativeRoutePicker() {
+        routePicker.layoutSubtreeIfNeeded()
+        func button(in view: NSView) -> NSButton? {
+            if let button = view as? NSButton { return button }
+            return view.subviews.lazy.compactMap { button(in: $0) }.first
+        }
+        button(in: routePicker)?.performClick(nil)
+    }
+
+    private func captureRouteVolume() {
+        routeVolume.capture(from: NSApp.windows, excluding: window)
+    }
+
+    func routePickerViewWillBeginPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        routeVolume.clear()
+        visibility.hold(true)
+        routeVolumeTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in self?.captureRouteVolume() }
+        routeVolumeTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+    func routePickerViewDidEndPresentingRoutes(_ routePickerView: AVRoutePickerView) {
+        captureRouteVolume()
+        routeVolumeTimer?.invalidate(); routeVolumeTimer = nil
+        visibility.hold(false)
+    }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard urls.contains(where: MediaFiles.accepts) else { return [] }
+        guard urls.contains(where: MediaFiles.accepts) || (session.current != nil && urls.contains(where: MediaFiles.acceptsSubtitle)) else { return [] }
         layer?.borderColor = FeatherAppearance.gray.cgColor
         layer?.borderWidth = 1
         return .copy
+    }
+    private func cancelDropConfirmation() {
+        let sheet = dropConfirmation?.window
+        dropConfirmation = nil
+        if let sheet { window?.endSheet(sheet, returnCode: .alertSecondButtonReturn) }
     }
     override func draggingExited(_ sender: NSDraggingInfo?) { layer?.borderWidth = 0 }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         layer?.borderWidth = 0
         let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        guard urls.contains(where: MediaFiles.accepts) else { return false }
-        open(urls)
+        return handleDroppedFiles(urls)
+    }
+
+    @discardableResult func handleDroppedFiles(_ urls: [URL]) -> Bool {
+        let media = urls.filter(MediaFiles.accepts)
+        let subtitle = urls.first(where: MediaFiles.acceptsSubtitle)
+        guard !media.isEmpty else {
+            guard session.current != nil, let subtitle else { return false }
+            engine.loadSubtitle(subtitle)
+            return true
+        }
+        func playDrop() {
+            open(media)
+            if let subtitle { engine.loadSubtitle(subtitle) }
+        }
+        guard session.current != nil else { playDrop(); return true }
+        guard let window, window.attachedSheet == nil else { return false }
+        let request = snapshot.requestID
+        let alert = NSAlert()
+        alert.messageText = "play this file?"
+        alert.informativeText = media[0].lastPathComponent
+        alert.addButton(withTitle: "play")
+        alert.addButton(withTitle: "cancel").keyEquivalent = "\u{1b}"
+        dropConfirmation = alert
+        if let content = alert.window.contentView { FeatherAppearance.apply(to: content) }
+        alert.beginSheetModal(for: window) { [weak self, weak alert] response in
+            guard let self, let alert, dropConfirmation === alert else { return }
+            dropConfirmation = nil
+            guard response == .alertFirstButtonReturn, snapshot.requestID == request else { return }
+            open(media)
+            if let subtitle { engine.loadSubtitle(subtitle) }
+        }
         return true
     }
 }

@@ -14,6 +14,12 @@ enum MediaFiles {
         guard type?.conforms(to: .image) != true else { return false }
         return type?.conforms(to: .audio) == true || type?.conforms(to: .movie) == true || extensions.contains(ext)
     }
+
+    static func acceptsSubtitle(_ url: URL) -> Bool {
+        url.isFileURL && ["srt", "vtt", "ass", "ssa"].contains(url.pathExtension.lowercased())
+            && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            && FileManager.default.isReadableFile(atPath: url.path)
+    }
 }
 
 struct PlaybackSession {

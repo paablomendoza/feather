@@ -10,8 +10,10 @@ struct SubtitleCue: Equatable {
         var result: [SubtitleCue] = []
         var index = 0
         func time(_ value: String) -> Double? {
-            let parts = value.replacingOccurrences(of: ",", with: ".").split(separator: ":").compactMap { Double($0) }
-            guard parts.count == 2 || parts.count == 3 else { return nil }
+            let tokens = value.replacingOccurrences(of: ",", with: ".").split(separator: ":")
+            let parts = tokens.compactMap { Double($0) }
+            guard parts.count == tokens.count, parts.count == 2 || parts.count == 3,
+                  parts.allSatisfy({ $0.isFinite && $0 >= 0 }), parts.suffix(2).allSatisfy({ $0 < 60 }) else { return nil }
             return parts.reduce(0) { $0 * 60 + $1 }
         }
         while index < lines.count {
@@ -20,14 +22,28 @@ struct SubtitleCue: Equatable {
             guard range.count == 2, let start = time(range[0].trimmingCharacters(in: .whitespaces)), let token = range[1].split(separator: " ").first, let end = time(String(token)), end > start else { continue }
             var body: [String] = []
             while index < lines.count && !lines[index].trimmingCharacters(in: .whitespaces).isEmpty { body.append(lines[index]); index += 1 }
-            let payload = body.joined(separator: "\n").replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression).replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "&lt;", with: "<").replacingOccurrences(of: "&gt;", with: ">").replacingOccurrences(of: "&nbsp;", with: " ").replacingOccurrences(of: "&quot;", with: "\"").replacingOccurrences(of: "&apos;", with: "'")
+            let payload = decodeEntities(body.joined(separator: "\n").replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression))
             result.append(SubtitleCue(start: start, end: end, text: payload))
         }
         return result.sorted { $0.start < $1.start }
     }
 
+    private static func decodeEntities(_ text: String) -> String {
+        let expression = try! NSRegularExpression(pattern: "&(#(?:x[0-9a-fA-F]+|[0-9]+)|amp|lt|gt|nbsp|quot|apos);")
+        var result = text
+        let named = ["amp": "&", "lt": "<", "gt": ">", "nbsp": " ", "quot": "\"", "apos": "'"]
+        for match in expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let range = Range(match.range, in: result), let tokenRange = Range(match.range(at: 1), in: text) else { continue }
+            let token = String(text[tokenRange])
+            let code = token.hasPrefix("#x") ? UInt32(token.dropFirst(2), radix: 16) : token.hasPrefix("#") ? UInt32(token.dropFirst()) : nil
+            let value = named[token] ?? code.flatMap { UnicodeScalar($0 == 0 ? 0xfffd : $0).map(String.init) }
+            if let value { result.replaceSubrange(range, with: value) }
+        }
+        return result
+    }
+
     static func timestamp(_ seconds: Double) -> String {
-        let ms = Int64(max(0, seconds) * 1000)
+        let ms = Int64(min(31_536_000, max(0, seconds.isFinite ? seconds : 0)) * 1000)
         return String(format: "%02lld:%02lld:%02lld.%03lld", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
     }
 }
@@ -37,12 +53,13 @@ final class CaptionStore: @unchecked Sendable {
     private var cues: [SubtitleCue] = []
     private var delay: Double = 0
     private var enabled = false
+    private var revision = 0
 
     func update(cues: [SubtitleCue]? = nil, delay: Double? = nil, enabled: Bool? = nil) {
         lock.lock(); defer { lock.unlock() }
-        if let cues { self.cues = cues }
-        if let delay { self.delay = delay }
-        if let enabled { self.enabled = enabled }
+        if let cues, cues != self.cues { self.cues = cues; revision += 1 }
+        if let delay, delay != self.delay { self.delay = delay; revision += 1 }
+        if let enabled, enabled != self.enabled { self.enabled = enabled; revision += 1 }
     }
 
     func text(at seconds: Double) -> String {
@@ -54,11 +71,11 @@ final class CaptionStore: @unchecked Sendable {
 
     func webVTT(from start: Double, to end: Double) -> String {
         lock.lock(); defer { lock.unlock() }
-        var text = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:0\n\n"
+        var text = "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00:00.000,MPEGTS:\(Int64(AirPlayClock.offset * 90_000))\n\n"
         if enabled {
-            for cue in cues where cue.end + delay > start && cue.start + delay < end {
+            for (index, cue) in cues.enumerated() where cue.end + delay > start && cue.start + delay < end {
                 let escaped = cue.text.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
-                text += "\(SubtitleCue.timestamp(max(start, cue.start + delay))) --> \(SubtitleCue.timestamp(min(end, cue.end + delay)))\n\(escaped)\n\n"
+                text += "\(revision)-\(index)\n\(SubtitleCue.timestamp(max(start, cue.start + delay))) --> \(SubtitleCue.timestamp(min(end, cue.end + delay)))\n\(escaped)\n\n"
             }
         }
         return text
